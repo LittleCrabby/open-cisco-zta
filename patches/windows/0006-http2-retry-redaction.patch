@@ -1,0 +1,375 @@
+From a773a3b210d366292243e6ca190b36d32ee46476 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Mon, 7 Dec 2026 23:00:08 +0800
+Subject: [PATCH] feat(dataplane): add Windows HTTP/2 transport, retry, and
+ platform glue
+
+---
+ src/dataplane/mod.rs  |   7 ++
+ src/dataplane/mux.rs  | 160 +++++++++++++++++++++++++++++++++++-------
+ src/net/tun_device.rs |   9 ++-
+ src/plugins/acidex.rs |   4 +-
+ src/plugins/mod.rs    |  20 ++++++
+ 5 files changed, 173 insertions(+), 27 deletions(-)
+
+diff --git a/src/dataplane/mod.rs b/src/dataplane/mod.rs
+index 529c7fe..7919ff6 100644
+--- a/src/dataplane/mod.rs
++++ b/src/dataplane/mod.rs
+@@ -1,5 +1,12 @@
+ pub mod masque;
+ pub mod mux;
++
++pub mod keepalive;
++#[cfg(target_os = "windows")]
++pub mod duo_memory;
++pub mod posture_report;
++pub mod proxy_auth;
++pub mod proxy_cookies;
+ pub mod relay;
+ pub mod router;
+ pub mod socks5;
+diff --git a/src/dataplane/mux.rs b/src/dataplane/mux.rs
+index f8183cf..24bfcb1 100644
+--- a/src/dataplane/mux.rs
++++ b/src/dataplane/mux.rs
+@@ -22,23 +22,77 @@ pub use crate::dataplane::stream::*;
+ /// Maximum time to establish a new TCP + mTLS + HTTP/2 connection to the Cisco ZPC proxy.
+ const H2_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+ 
++/// Type-erased async IO stream used to unify the OpenSSL and Schannel TLS
++/// backends (re-exported from crypto).
++use crate::crypto::AsyncIo;
++
+ /// Maximum time to wait for `h2::client::SendRequest::ready()` on a cached connection.
+ const H2_READY_TIMEOUT: Duration = Duration::from_secs(5);
+ 
+ /// Maximum time to wait for an HTTP/2 `CONNECT` or `CONNECT-UDP` response header from the proxy
+ /// on the final attempt.
+-const H2_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
++const H2_CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
++
++/// First-attempt timeout. A stalled on-premises ZTA Connector returns `504 Gateway Timeout`
++/// after roughly 7.15s, so 12s keeps that case inside the first attempt while failing much
++/// faster than the previous fixed 35s value.
++const H2_FIRST_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+ 
+-/// Fast per-stream timeout for initial `HTTP/2 CONNECT` / `CONNECT-UDP` attempts so a stream
+-/// routed to a stalled on-premises ZTA Connector (which takes ~7.15s to return `504 Gateway Timeout`)
+-/// is cancelled (`RST_STREAM`) and retried on a fresh stream in 2.5s without tearing down the
+-/// shared HTTP/2 connection.
+-const H2_FAST_CONNECT_TIMEOUT: Duration = Duration::from_millis(2500);
++/// Timeout for intermediate retries: longer than the first attempt, still bounded.
++const H2_RETRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+ 
+ /// Maximum number of `HTTP/2 CONNECT` / `CONNECT-UDP` attempts across transient connection errors
+ /// or upstream ZTA connector gateway errors (`502` / `503` / `504`).
+ const H2_MAX_CONNECT_ATTEMPTS: usize = 3;
+ 
++/// Per-attempt timeout. The final attempt gets the full configured timeout; earlier attempts
++/// fail fast and consume the retry budget.
++fn connect_attempt_timeout(
++    attempt: usize,
++    has_more_attempts: bool,
++    final_timeout: Duration,
++) -> Duration {
++    if !has_more_attempts {
++        return final_timeout;
++    }
++    let timeout = if attempt == 0 {
++        H2_FIRST_CONNECT_TIMEOUT
++    } else {
++        H2_RETRY_CONNECT_TIMEOUT
++    };
++    timeout.min(final_timeout)
++}
++
++/// Exponential backoff before retrying: 250ms, 500ms, 1s, capped at 2s.
++fn retry_backoff(attempt: usize) -> Duration {
++    let shift = attempt.min(3) as u32;
++    Duration::from_millis(250u64 << shift)
++}
++
++/// Format headers for logs without leaking credentials or session cookies.
++fn redacted_headers(headers: &HeaderMap) -> String {
++    const SENSITIVE: &[&str] = &[
++        "authorization",
++        "proxy-authorization",
++        "cookie",
++        "set-cookie",
++        "proxy-authenticate",
++        "www-authenticate",
++    ];
++    headers
++        .iter()
++        .map(|(name, value)| {
++            let lower = name.as_str().to_ascii_lowercase();
++            if SENSITIVE.contains(&lower.as_str()) {
++                format!("{}: <redacted>", name)
++            } else {
++                format!("{}: {}", name, value.to_str().unwrap_or("<binary>"))
++            }
++        })
++        .collect::<Vec<_>>()
++        .join(", ")
++}
++
+ /// Returns `true` if `status` indicates a transient upstream ZTA Connector / gateway failure
+ /// (`502 Bad Gateway`, `503 Service Unavailable`, `504 Gateway Timeout`) that should be retried
+ /// on a new HTTP/2 stream.
+@@ -199,6 +253,7 @@ pub struct Http2MuxTransport {
+     proxy_port: u16,
+     cert_path: Option<PathBuf>,
+     key_path: Option<PathBuf>,
++    use_store_identity: bool,
+     flow_provider: Arc<dyn FlowMetadataProvider>,
+     cached_client: Arc<RwLock<Option<CachedH2Client>>>,
+     connecting_lock: Arc<Mutex<()>>,
+@@ -212,6 +267,7 @@ impl Http2MuxTransport {
+         proxy_port: u16,
+         cert_path: Option<PathBuf>,
+         key_path: Option<PathBuf>,
++        use_store_identity: bool,
+         flow_provider: Option<Arc<dyn FlowMetadataProvider>>,
+     ) -> Self {
+         Self {
+@@ -219,6 +275,7 @@ impl Http2MuxTransport {
+             proxy_port,
+             cert_path,
+             key_path,
++            use_store_identity,
+             flow_provider: flow_provider
+                 .unwrap_or_else(|| Arc::new(DefaultAcidexProvider::new())),
+             cached_client: Arc::new(RwLock::new(None)),
+@@ -292,8 +349,25 @@ impl Http2MuxTransport {
+ 
+         let cert_opt = self.cert_path.as_deref().filter(|p| p.exists());
+         let key_opt = self.key_path.as_deref().filter(|p| p.exists());
++
++        // On Windows, if there is no software PEM key but a Cisco ZTNA
++        // certificate exists in the certificate store (TPM-protected key),
++        // use rustls with an in-place CNG signer. Windows Schannel fails on
++        // this proxy's TLS 1.3 post-handshake messages (SEC_E_DECRYPT_FAILURE).
++        // Otherwise use the OpenSSL/PEM path.
++        #[cfg(target_os = "windows")]
++        let use_store_identity = self.use_store_identity
++            && key_opt.is_none()
++            && crate::crypto::schannel_identity::identity_available();
++        #[cfg(not(target_os = "windows"))]
++        let use_store_identity = false;
++
+         let tls_cfg = TlsConfig::for_h2(cert_opt, key_opt);
+-        let connector = create_ssl_connector(&tls_cfg)?;
++        let connector = if use_store_identity {
++            None
++        } else {
++            Some(create_ssl_connector(&tls_cfg)?)
++        };
+ 
+         let proxy_host = self.proxy_host.clone();
+         let proxy_port = self.proxy_port;
+@@ -313,21 +387,43 @@ impl Http2MuxTransport {
+                 let local_ip = tcp.local_addr().ok().map(|a| a.ip());
+                 let peer_addr = tcp.peer_addr().ok();
+ 
+-                let ssl = connector
+-                    .configure()?
+-                    .into_ssl(&proxy_host)
+-                    .context("Failed to configure SSL for proxy")?;
+-
+-                let mut tls_stream = tokio_openssl::SslStream::new(ssl, tcp)?;
+-                Pin::new(&mut tls_stream)
+-                    .connect()
+-                    .await
+-                    .context("mTLS handshake failed with Cisco proxy")?;
++                // Type-erase the TLS stream so both backends unify for h2.
++                let io: Pin<Box<dyn AsyncIo>> =
++                    if let Some(connector) = connector {
++                        let ssl = connector
++                            .configure()?
++                            .into_ssl(&proxy_host)
++                            .context("Failed to configure SSL for proxy")?;
++                        let mut tls_stream = tokio_openssl::SslStream::new(ssl, tcp)?;
++                        Pin::new(&mut tls_stream)
++                            .connect()
++                            .await
++                            .context("mTLS handshake failed with Cisco proxy")?;
++                        Box::pin(tls_stream)
++                    } else {
++                        #[cfg(target_os = "windows")]
++                        {
++                            tracing::info!(
++                                "Using Windows certificate-store (TPM) identity via rustls + CNG signer for mTLS"
++                            );
++                            let tls = crate::crypto::rustls_cng::connect(
++                                &proxy_host,
++                                tcp,
++                                b"h2",
++                            )
++                            .await?;
++                            Box::pin(tls)
++                        }
++                        #[cfg(not(target_os = "windows"))]
++                        {
++                            anyhow::bail!("No TLS backend available");
++                        }
++                    };
+ 
+                 let (client, h2_conn) = h2::client::Builder::new()
+                     .initial_window_size(1024 * 1024)
+                     .initial_connection_window_size(4 * 1024 * 1024)
+-                    .handshake(tls_stream)
++                    .handshake(io)
+                     .await
+                     .context("HTTP/2 handshake failed with Cisco proxy")?;
+ 
+@@ -445,6 +541,14 @@ impl Http2MuxTransport {
+ 
+         let mut headers = HeaderMap::new();
+         self.flow_provider.append_headers(&flow_info, &mut headers);
++        crate::dataplane::proxy_auth::apply(&mut headers);
++        // Echo proxy-issued cookies (e.g. `posture-cookie`) back to the proxy,
++        // mirroring the official client's HttpCookieStore behavior.
++        if let Some(cookie) = crate::dataplane::proxy_cookies::cookie_header(&self.proxy_host) {
++            if let Ok(v) = http::HeaderValue::from_str(&cookie) {
++                headers.insert(http::header::COOKIE, v);
++            }
++        }
+         (host_str, port_num, headers)
+     }
+ 
+@@ -458,6 +562,9 @@ impl Http2MuxTransport {
+         F: Fn() -> Result<Request<()>>,
+     {
+         for attempt in 0..H2_MAX_CONNECT_ATTEMPTS {
++            if attempt > 0 {
++                tokio::time::sleep(retry_backoff(attempt - 1)).await;
++            }
+             let has_more_attempts = attempt + 1 < H2_MAX_CONNECT_ATTEMPTS;
+             let (conn_id, mut ready_client) = self.get_or_create_client().await?;
+             let request = build_request()?;
+@@ -482,11 +589,8 @@ impl Http2MuxTransport {
+                 }
+             };
+ 
+-            let attempt_timeout = if has_more_attempts {
+-                std::cmp::min(self.connect_timeout, H2_FAST_CONNECT_TIMEOUT)
+-            } else {
+-                self.connect_timeout
+-            };
++            let attempt_timeout =
++                connect_attempt_timeout(attempt, has_more_attempts, self.connect_timeout);
+ 
+             let response = match tokio::time::timeout(attempt_timeout, response_future).await {
+                 Ok(Ok(resp)) => resp,
+@@ -545,7 +649,14 @@ impl Http2MuxTransport {
+             };
+ 
+             let status = response.status();
+-            tracing::info!("{} response status for {}: {}", proto_label, authority, status);
++            crate::dataplane::proxy_cookies::capture(&self.proxy_host, response.headers());
++            tracing::info!(
++                "{} response status for {}: {} headers {}",
++                proto_label,
++                authority,
++                status,
++                redacted_headers(response.headers())
++            );
+ 
+             if status == http::StatusCode::OK {
+                 let (_, recv_stream) = response.into_parts();
+@@ -567,6 +678,7 @@ impl Http2MuxTransport {
+                     authority
+                 );
+             } else if status == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
++                crate::dataplane::proxy_auth::handle_challenge(response.headers());
+                 bail!(
+                     "HTTP/2 {} proxy authentication required (407) for {}",
+                     proto_label,
+diff --git a/src/net/tun_device.rs b/src/net/tun_device.rs
+index e9f5d61..819eff6 100644
+--- a/src/net/tun_device.rs
++++ b/src/net/tun_device.rs
+@@ -598,7 +598,14 @@ impl TunDevice {
+                     else {
+                         continue;
+                     };
+-                    if remote.port() == 53 {
++                    // Intercept DNS queries, EXCEPT those addressed to our own
++                    // upstream resolver. When the steering config routes the
++                    // upstream DNS IP into this TUN (e.g. public resolvers in
++                    // the TIA CIDR include list), handling it here would loop
++                    // forever: handle_query relays it back into the TUN.
++                    // Instead let the CONNECT-UDP flow carry it through the
++                    // ZTNA proxy, which resolves it on our behalf.
++                    if remote.port() == 53 && remote.ip() != upstream.ip() {
+                         let router = Arc::clone(&router);
+                         let fake_pool = fake_pool.clone();
+                         let tx = tx.clone();
+diff --git a/src/plugins/acidex.rs b/src/plugins/acidex.rs
+index ba97168..2176bab 100644
+--- a/src/plugins/acidex.rs
++++ b/src/plugins/acidex.rs
+@@ -219,7 +219,7 @@ impl AcidexPayload {
+                         client: ClientDetail {
+                             name: "Zero Trust Access".to_string(),
+                             version: "5.1.17.5300".to_string(),
+-                            platform: "win-x86_64".to_string(),
++                            platform: "win".to_string(),
+                             global_udid,
+                         },
+                         os: OsDetail {
+@@ -277,7 +277,7 @@ mod tests {
+     #[test]
+     fn test_spoofed_windows_profile() {
+         let payload = AcidexPayload::with_profile(OsProfile::Windows);
+-        assert_eq!(payload.acidex.client.platform, "win-x86_64");
++        assert_eq!(payload.acidex.client.platform, "win");
+         assert_eq!(payload.acidex.os.platform, "win");
+         assert_eq!(payload.acidex.os.name, "Windows 11 Pro");
+         assert_eq!(payload.acidex.os.arch, "x86_64");
+diff --git a/src/plugins/mod.rs b/src/plugins/mod.rs
+index 10530f9..9e018c4 100644
+--- a/src/plugins/mod.rs
++++ b/src/plugins/mod.rs
+@@ -34,6 +34,19 @@ impl DefaultAcidexProvider {
+     }
+ }
+ 
++/// Best-effort detection of the machine's primary private IPv4 address
++/// (used for the `x-acidex-network-private-ip` telemetry header).
++fn local_private_ip() -> Option<String> {
++    static CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
++    CACHE
++        .get_or_init(|| {
++            let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
++            s.connect("8.8.8.8:80").ok()?;
++            Some(s.local_addr().ok()?.ip().to_string())
++        })
++        .clone()
++}
++
+ impl FlowMetadataProvider for DefaultAcidexProvider {
+     fn append_headers(&self, _flow: &FlowInfo, headers: &mut HeaderMap) {
+         let h = &self.payload.acidex;
+@@ -48,13 +61,20 @@ impl FlowMetadataProvider for DefaultAcidexProvider {
+         insert_str("x-acidex-client-version", &h.client.version);
+         insert_str("x-acidex-client-platform", &h.client.platform);
+         insert_str("x-acidex-client-global-udid", &h.client.global_udid);
++        insert_str("x-acidex-client-te-machine-id", &h.system.udid);
+         insert_str("x-acidex-os-name", &h.os.name);
+         insert_str("x-acidex-os-version", &h.os.version);
+         insert_str("x-acidex-os-arch", &h.os.arch);
+         insert_str("x-acidex-os-platform", &h.os.platform);
++        insert_str("x-acidex-os-sub-platform", &h.os.platform);
+         insert_str("x-acidex-system-hostname", &h.system.hostname);
+         insert_str("x-acidex-system-vendor", &h.system.hardware_vendor);
+         insert_str("x-acidex-system-model", &h.system.hardware_model);
+         insert_str("x-acidex-system-serial", &h.system.hardware_serial);
++        insert_str("x-acidex-user-logon-user-count", "1");
++        if let Some(ip) = local_private_ip() {
++            insert_str("x-acidex-network-private-ip", &ip);
++        }
++        insert_str("x-zta-network-fingerprints-matched", "false");
+     }
+ }

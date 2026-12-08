@@ -219,7 +219,7 @@ impl AcidexPayload {
                         client: ClientDetail {
                             name: "Zero Trust Access".to_string(),
                             version: "5.1.17.5300".to_string(),
-                            platform: "win-x86_64".to_string(),
+                            platform: "win".to_string(),
                             global_udid,
                         },
                         os: OsDetail {
@@ -277,7 +277,7 @@ mod tests {
     #[test]
     fn test_spoofed_windows_profile() {
         let payload = AcidexPayload::with_profile(OsProfile::Windows);
-        assert_eq!(payload.acidex.client.platform, "win-x86_64");
+        assert_eq!(payload.acidex.client.platform, "win");
         assert_eq!(payload.acidex.os.platform, "win");
         assert_eq!(payload.acidex.os.name, "Windows 11 Pro");
         assert_eq!(payload.acidex.os.arch, "x86_64");

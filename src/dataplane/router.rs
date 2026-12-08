@@ -211,6 +211,21 @@ impl RouteMatcher {
         }
         self.fqdn_includes.len()
     }
+
+    /// Picks a lightweight CONNECT target for the periodic session-keepalive probe.
+    /// Prefers exact FQDN includes (real registered apps); falls back to the bare
+    /// base domain of the first wildcard include.
+    pub fn keepalive_authority(&self) -> Option<String> {
+        for pat in &self.fqdn_includes {
+            if let DomainPattern::Exact(e) = pat {
+                return Some(e.clone());
+            }
+        }
+        self.fqdn_includes.iter().find_map(|pat| match pat {
+            DomainPattern::Wildcard(base) => Some(base.clone()),
+            DomainPattern::Exact(_) => None,
+        })
+    }
 }
 
 #[cfg(test)]

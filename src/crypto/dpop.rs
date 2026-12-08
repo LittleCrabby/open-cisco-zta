@@ -1,9 +1,9 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
-use p256::pkcs8::{EncodePublicKey, LineEnding};
+use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey, LineEnding};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -37,12 +37,31 @@ pub struct DpopClaims {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dr_ath: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub dha_enroll_ath: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub body_hash: Option<String>,
+    /// Extra flat claims (e.g. Cisco ACME challenge `token`). Sorted map so
+    /// the serialized JSON is deterministic.
+    #[serde(flatten, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub extra: std::collections::BTreeMap<String, String>,
 }
 
+/// Optional external (CNG KSP) signer: the private key lives inside the
+/// Windows CNG key storage provider and cannot be exported, so proofs are
+/// signed via NCrypt with the public key coordinates carried in the JWK.
+#[derive(Clone)]
+struct CngExternalSigner {
+    key_name: String,
+    provider: String,
+}
+
+#[derive(Clone)]
 pub struct DpopSigner {
     signing_key: SigningKey,
     jwk: JwkEcKey,
+    /// When set, signatures are produced by the CNG KSP key (the built-in
+    /// `signing_key` is unused and only a placeholder).
+    external: Option<CngExternalSigner>,
 }
 
 impl DpopSigner {
@@ -54,8 +73,7 @@ impl DpopSigner {
 
     pub fn from_signing_key(signing_key: SigningKey) -> Self {
         let verifying_key = signing_key.verifying_key();
-        let encoded_point = verifying_key.to_encoded_point(false);
-        let x_bytes = encoded_point.x().expect("x coordinate missing");
+        let encoded_point = verifying_key.to_encoded_point(false);        let x_bytes = encoded_point.x().expect("x coordinate missing");
         let y_bytes = encoded_point.y().expect("y coordinate missing");
 
         let jwk = JwkEcKey {
@@ -65,7 +83,53 @@ impl DpopSigner {
             y: URL_SAFE_NO_PAD.encode(y_bytes),
         };
 
-        Self { signing_key, jwk }
+        Self {
+            signing_key,
+            jwk,
+            external: None,
+        }
+    }
+
+    /// Build a signer backed by the ECDSA P-256 CNG KSP key `key_name`.
+    /// The JWK (and RFC 7638 thumbprint) reflects the CNG container's public
+    /// key; every signature is computed via `NCryptSignHash`.
+    #[cfg(windows)]
+    pub fn from_cng(key_name: &str) -> Result<Self> {
+        let (x, y) = crate::crypto::cng_sign::export_pubkey_coords(key_name)?;
+        Self::from_cng_parts(
+            key_name,
+            crate::crypto::cng_sign::MS_KEY_STORAGE_PROVIDER,
+            &x,
+            &y,
+        )
+    }
+
+    /// CNG-backed signer with an explicit KSP provider (e.g. the TPM-backed
+    /// "Microsoft Platform Crypto Provider" used by official client certs).
+    #[cfg(windows)]
+    pub fn from_cng_prov(key_name: &str, provider: &str) -> Result<Self> {
+        let (x, y) = crate::crypto::cng_sign::export_pubkey_coords_prov(key_name, provider)?;
+        Self::from_cng_parts(key_name, provider, &x, &y)
+    }
+
+    #[cfg(windows)]
+    fn from_cng_parts(key_name: &str, provider: &str, x: &[u8], y: &[u8]) -> Result<Self> {
+        let jwk = JwkEcKey {
+            kty: "EC".to_string(),
+            crv: "P-256".to_string(),
+            x: URL_SAFE_NO_PAD.encode(&x),
+            y: URL_SAFE_NO_PAD.encode(&y),
+        };
+        // Placeholder key — never used when `external` is set.
+        let signing_key = SigningKey::from_slice(&[1u8; 32])?;
+        Ok(Self {
+            signing_key,
+            jwk,
+            external: Some(CngExternalSigner {
+                key_name: key_name.to_string(),
+                provider: provider.to_string(),
+            }),
+        })
     }
 
     pub fn jwk(&self) -> &JwkEcKey {
@@ -78,6 +142,25 @@ impl DpopSigner {
             .verifying_key()
             .to_public_key_pem(LineEnding::LF)?;
         Ok(pem)
+    }
+
+    /// Export the private key as SEC1 PKCS#8 PEM (for persistence across runs).
+    pub fn private_key_pem(&self) -> Result<String> {
+        let pem = self.signing_key.to_pkcs8_pem(LineEnding::LF)?;
+        Ok(pem.to_string())
+    }
+
+    /// Rebuild a signer from a PKCS#8 PEM private key produced by `private_key_pem`.
+    pub fn from_pem(pem: &str) -> Result<Self> {
+        let signing_key = SigningKey::from_pkcs8_pem(pem.trim())
+            .map_err(|e| anyhow::anyhow!("Invalid DPoP private key PEM: {}", e))?;
+        Ok(Self::from_signing_key(signing_key))
+    }
+
+    /// Access to the underlying P-256 signing key (for signing payloads that
+    /// are not DPoP proofs, e.g. the Duo registration payload).
+    pub fn signing_key(&self) -> &SigningKey {
+        &self.signing_key
     }
 
     /// RFC 7638 JWK Thumbprint (SHA-256 base64url encoded)
@@ -98,7 +181,20 @@ impl DpopSigner {
         url: &str,
         access_token: Option<&str>,
     ) -> Result<String> {
-        self.generate_proof_with_body(method, url, access_token, None)
+        self.generate_proof_with_claims(method, url, access_token, &[])
+    }
+
+    /// DPoP proof with additional flat claims (e.g. the Cisco `ztna-jwt`
+    /// ACME challenge token — the official client adds it via
+    /// `DpopProof::Builder::HashAndAddPayloadClaim`).
+    pub fn generate_proof_with_claims(
+        &self,
+        method: &str,
+        url: &str,
+        access_token: Option<&str>,
+        extra_claims: &[(&str, String)],
+    ) -> Result<String> {
+        self.generate_proof_with_body_claims(method, url, access_token, None, extra_claims)
     }
 
     pub fn generate_proof_with_body(
@@ -107,6 +203,17 @@ impl DpopSigner {
         url: &str,
         access_token: Option<&str>,
         body: Option<&[u8]>,
+    ) -> Result<String> {
+        self.generate_proof_with_body_claims(method, url, access_token, body, &[])
+    }
+
+    fn generate_proof_with_body_claims(
+        &self,
+        method: &str,
+        url: &str,
+        access_token: Option<&str>,
+        body: Option<&[u8]>,
+        extra_claims: &[(&str, String)],
     ) -> Result<String> {
         let header = DpopHeader {
             typ: "dpop+jwt".to_string(),
@@ -138,10 +245,57 @@ impl DpopSigner {
             ath,
             elb_ath: None,
             dr_ath: None,
+            dha_enroll_ath: None,
             body_hash,
+            extra: extra_claims
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
         };
 
         self.sign_claims(&header, &claims)
+    }
+
+    /// Same as `generate_proof_with_body`, with an explicit signature encoding
+    /// ("raw" for JOSE ES256, "der" for Cisco's SHA256withECDSA verifier).
+    pub fn generate_proof_with_body_enc(
+        &self,
+        method: &str,
+        url: &str,
+        access_token: Option<&str>,
+        body: Option<&[u8]>,
+        enc: &str,
+    ) -> Result<String> {
+        let header = DpopHeader {
+            typ: "dpop+jwt".to_string(),
+            alg: "ES256".to_string(),
+            jwk: self.jwk.clone(),
+        };
+        let clean_url = url.split(&['?', '#'][..]).next().unwrap_or(url);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let ath = access_token.map(|tok| {
+            let mut hasher = Sha256::new();
+            hasher.update(tok.as_bytes());
+            URL_SAFE_NO_PAD.encode(hasher.finalize())
+        });
+        let body_hash = body.map(|b| {
+            let mut hasher = Sha256::new();
+            hasher.update(b);
+            URL_SAFE_NO_PAD.encode(hasher.finalize())
+        });
+        let claims = DpopClaims {
+            jti: Uuid::new_v4().to_string(),
+            htm: method.to_uppercase(),
+            htu: clean_url.to_string(),
+            iat: now,
+            ath,
+            elb_ath: None,
+            dr_ath: None,
+            dha_enroll_ath: None,
+            body_hash,
+            extra: Default::default(),
+        };
+        self.sign_claims_with(&header, &claims, Some(enc))
     }
 
     /// Generates a DPoP proof for Cisco DHA registration (`actionSendDhaRegistrationRequest`),
@@ -190,13 +344,85 @@ impl DpopSigner {
             ath: None,
             elb_ath: Some(elb_ath),
             dr_ath: Some(dr_ath),
+            dha_enroll_ath: None,
             body_hash: Some(body_hash),
+            extra: Default::default(),
+        };
+
+        self.sign_claims(&header, &claims)
+    }
+
+    /// Generates a DPoP proof for the DHA enrollment completion notification
+    /// (`actionSendDhaEnrollCompleteNotification`): the proof carries `htu` and a
+    /// custom `dha_enroll_ath` claim (SHA-256 of the DHA enroll init JWT), with no
+    /// body hash (empty-body POST).
+    pub fn generate_dha_done_proof(
+        &self,
+        method: &str,
+        url: &str,
+        sso_jwt: &str,
+        dr_jwt: &str,
+        dha_enroll_jwt: &str,
+        ath_is_raw: bool,
+        include_elbdr: bool,
+        htu_override: Option<&str>,
+    ) -> Result<String> {
+        let header = DpopHeader {
+            typ: "dpop+jwt".to_string(),
+            alg: "ES256".to_string(),
+            jwk: self.jwk.clone(),
+        };
+
+        let clean_url = url.split(&['?', '#'][..]).next().unwrap_or(url);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+
+        let mut hash = |input: &str| {
+            let mut hasher = Sha256::new();
+            hasher.update(input.as_bytes());
+            URL_SAFE_NO_PAD.encode(hasher.finalize())
+        };
+
+        let dha_ath = if ath_is_raw {
+            dha_enroll_jwt.to_string()
+        } else {
+            hash(dha_enroll_jwt)
+        };
+
+        let claims = DpopClaims {
+            jti: Uuid::new_v4().to_string(),
+            htm: method.to_uppercase(),
+            htu: clean_url.to_string(),
+            iat: now,
+            ath: None,
+            elb_ath: if include_elbdr { Some(hash(sso_jwt)) } else { None },
+            dr_ath: if include_elbdr { Some(hash(dr_jwt)) } else { None },
+            dha_enroll_ath: Some(dha_ath),
+            body_hash: None,
+            extra: Default::default(),
+        };
+        // Official actionSendDhaEnrollCompleteNotification (0x542d00) signs
+        // htu from a *separate* enroller field (this+0x358 = dha_base_url
+        // prefixed with https://) appended "/dhaEnrollDone", while the POST
+        // target URL comes from this+0x48 (SSO dha_reg_url host). These two
+        // hosts differ in the official flow; htu_override reproduces that.
+        let claims = DpopClaims {
+            htu: htu_override.map(|s| s.to_string()).unwrap_or(claims.htu),
+            ..claims
         };
 
         self.sign_claims(&header, &claims)
     }
 
     fn sign_claims(&self, header: &DpopHeader, claims: &DpopClaims) -> Result<String> {
+        self.sign_claims_with(header, claims, None)
+    }
+
+    fn sign_claims_with(
+        &self,
+        header: &DpopHeader,
+        claims: &DpopClaims,
+        enc: Option<&str>,
+    ) -> Result<String> {
         let header_json = serde_json::to_string(header)?;
         let claims_json = serde_json::to_string(claims)?;
 
@@ -204,12 +430,53 @@ impl DpopSigner {
         let claims_b64 = URL_SAFE_NO_PAD.encode(claims_json.as_bytes());
 
         let signing_input = format!("{}.{}", header_b64, claims_b64);
-        let signature: Signature = self.signing_key.sign(signing_input.as_bytes());
 
-        let sig_b64 = URL_SAFE_NO_PAD.encode(signature.to_bytes());
+        let raw_sig: Vec<u8> = if let Some(ext) = &self.external {
+            use sha2::Digest as _;
+            let digest = Sha256::digest(signing_input.as_bytes());
+            crate::crypto::cng_sign::sign_ecdsa_digest_raw_prov(&ext.key_name, &digest, &ext.provider)
+                .context("CNG DPoP signature failed")?
+        } else {
+            let signature: Signature = self.signing_key.sign(signing_input.as_bytes());
+            signature.to_bytes().to_vec()
+        };
+
+        let mode = enc
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| std::env::var("OCZ_DPOP_SIG").unwrap_or_default());
+        let sig_bytes: Vec<u8> = if mode.eq_ignore_ascii_case("der") {
+            der_encode(&raw_sig)
+        } else {
+            raw_sig
+        };
+        let sig_b64 = URL_SAFE_NO_PAD.encode(&sig_bytes);
 
         Ok(format!("{}.{}", signing_input, sig_b64))
     }
+}
+
+/// DER-encode a raw (P1363) ECDSA signature for verifiers that expect
+/// `SHA256withECDSA` output instead of JOSE `ES256`.
+fn der_encode(raw: &[u8]) -> Vec<u8> {
+    fn int_bytes(v: &[u8]) -> Vec<u8> {
+        let mut i = 0;
+        while i + 1 < v.len() && v[i] == 0 {
+            i += 1;
+        }
+        let mut b = v[i..].to_vec();
+        if b[0] & 0x80 != 0 {
+            b.insert(0, 0);
+        }
+        let mut out = vec![0x02, b.len() as u8];
+        out.extend_from_slice(&b);
+        out
+    }
+    let (r, s) = raw.split_at(raw.len() / 2);
+    let mut body = int_bytes(r);
+    body.extend(int_bytes(s));
+    let mut out = vec![0x30, body.len() as u8];
+    out.extend(body);
+    out
 }
 
 #[cfg(test)]

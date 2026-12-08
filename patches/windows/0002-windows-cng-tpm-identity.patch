@@ -1,0 +1,1805 @@
+From eb1409cddce994371620c9e053ef48260048646f Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Mon, 7 Dec 2026 23:00:03 +0800
+Subject: [PATCH] feat(windows): add CNG/TPM-backed TLS identity and official
+ enrollment import
+
+---
+ src/config/schema.rs            |   6 +
+ src/control/import_official.rs  | 238 ++++++++++++++++++
+ src/control/mod.rs              |   1 +
+ src/crypto/cng_sign.rs          | 298 +++++++++++++++++++++++
+ src/crypto/mod.rs               |  24 +-
+ src/crypto/rustls_cng.rs        | 415 ++++++++++++++++++++++++++++++++
+ src/crypto/schannel_identity.rs | 336 ++++++++++++++++++++++++++
+ src/crypto/tpm_sign.rs          | 383 +++++++++++++++++++++++++++++
+ 8 files changed, 1699 insertions(+), 2 deletions(-)
+ create mode 100644 src/control/import_official.rs
+ create mode 100644 src/crypto/cng_sign.rs
+ create mode 100644 src/crypto/rustls_cng.rs
+ create mode 100644 src/crypto/schannel_identity.rs
+ create mode 100644 src/crypto/tpm_sign.rs
+
+diff --git a/src/config/schema.rs b/src/config/schema.rs
+index 6daf091..e30b01e 100644
+--- a/src/config/schema.rs
++++ b/src/config/schema.rs
+@@ -42,6 +42,12 @@ pub struct EnrollmentState {
+     pub client_cert_alias: Option<String>,
+     #[serde(default)]
+     pub os_profile: Option<String>,
++    /// Origin of the client mTLS identity. `None` (or `"pem"`) means the
++    /// locally enrolled PEM files; `"windows-store"` means the certificate is
++    /// read from the Windows certificate store (TPM-backed, non-exportable),
++    /// imported from an official Cisco Secure Client enrollment.
++    #[serde(default)]
++    pub cert_source: Option<String>,
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+diff --git a/src/control/import_official.rs b/src/control/import_official.rs
+new file mode 100644
+index 0000000..c3ca2d4
+--- /dev/null
++++ b/src/control/import_official.rs
+@@ -0,0 +1,238 @@
++//! Import enrollment state and cached ZTNA config from an installed official
++//! Cisco Secure Client, reusing its Windows certificate-store (TPM-protected)
++//! client certificate for mTLS instead of issuing a new one via ACME.
++//!
++//! The official client's certificate private key is generated in the TPM /
++//! Platform Crypto Provider and is not exportable. It can, however, be used in
++//! place through Schannel (see `crypto::schannel_identity`). By importing the
++//! official enrollment metadata and marking `cert_source = "windows-store"`,
++//! the data plane and ConfigSync will present that certificate for mTLS.
++
++use anyhow::{Context, Result};
++#[cfg(not(target_os = "windows"))]
++use anyhow::bail;
++use serde_json::Value;
++use std::fs;
++use std::path::{Path, PathBuf};
++
++use crate::config::{ConfigManager, EnrollmentState, ZtnaConfigWrapper};
++
++/// Result of a successful import, for CLI display.
++pub struct ImportOutcome {
++    pub enrollment_source: PathBuf,
++    pub config_source: Option<PathBuf>,
++    pub org_id: String,
++    pub user_id: String,
++    pub ztna_device_id: String,
++    pub cert_fingerprint: Option<String>,
++    pub resource_count: usize,
++}
++
++/// Default locations where the official Cisco Secure Client stores its ZTNA
++/// enrollment state and cached config.
++fn official_enrollment_dirs() -> Vec<PathBuf> {
++    let mut dirs = Vec::new();
++    #[cfg(target_os = "windows")]
++    if let Ok(pd) = std::env::var("ProgramData") {
++        dirs.push(
++            PathBuf::from(pd)
++                .join("Cisco")
++                .join("Cisco Secure Client")
++                .join("ZTA")
++                .join("enrollments"),
++        );
++    }
++    #[cfg(not(target_os = "windows"))]
++    dirs.push(PathBuf::from("/opt/cisco/secureclient/zta/enrollments"));
++    dirs
++}
++
++/// Pick the most recently modified `*.json` in a directory (excluding
++/// subdirectories). When `prefer_stem` is set, a file with that stem wins.
++fn newest_json(dir: &Path, prefer_stem: Option<&str>) -> Result<PathBuf> {
++    let entries = fs::read_dir(dir)
++        .with_context(|| format!("Failed to read official directory {:?}", dir))?;
++    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
++    for entry in entries.flatten() {
++        let path = entry.path();
++        if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("json") {
++            continue;
++        }
++        if let Some(stem) = prefer_stem {
++            if path.file_stem().and_then(|s| s.to_str()) == Some(stem) {
++                return Ok(path);
++            }
++        }
++        let modified = entry
++            .metadata()
++            .and_then(|m| m.modified())
++            .unwrap_or(std::time::UNIX_EPOCH);
++        candidates.push((modified, path));
++    }
++    candidates.sort_by(|a, b| b.0.cmp(&a.0));
++    candidates
++        .into_iter()
++        .next()
++        .map(|(_, p)| p)
++        .with_context(|| format!("No *.json enrollment file found in {:?}", dir))
++}
++
++/// Read a field from the official enrollment JSON accepting either a JSON
++/// string or a number (the official client stores timestamps/intervals as
++/// numbers while our schema uses `Option<String>`).
++fn flexible_string(v: &Value, key: &str) -> Option<String> {
++    match v.get(key) {
++        Some(Value::String(s)) => Some(s.clone()),
++        Some(Value::Number(n)) => Some(n.to_string()),
++        Some(Value::Bool(b)) => Some(b.to_string()),
++        _ => None,
++    }
++}
++
++fn required_string(v: &Value, key: &str) -> Result<String> {
++    flexible_string(v, key)
++        .with_context(|| format!("Official enrollment is missing required field '{}'", key))
++}
++
++/// Locate and validate the official ZTNA certificate in the Windows
++/// certificate store, matching the imported device id. On non-Windows
++/// platforms this import path is not supported (no Schannel / TPM store).
++fn verify_store_identity(device_id: &str) -> Result<Option<String>> {
++    #[cfg(target_os = "windows")]
++    {
++        let cert = crate::crypto::schannel_identity::find_ztna_cert(Some(device_id))
++            .context("No matching Cisco ZTNA certificate in LocalMachine\\MY store")?;
++        Ok(Some(
++            crate::crypto::schannel_identity::cert_fingerprint_hex(&cert),
++        ))
++    }
++    #[cfg(not(target_os = "windows"))]
++    {
++        let _ = device_id;
++        bail!(
++            "import-official requires Windows: the official client certificate is \
++             protected by the Windows certificate store (TPM) and can only be used \
++             through Schannel on Windows."
++        )
++    }
++}
++
++/// Import official enrollment + cached config into the local config directory.
++pub fn import(mgr: &ConfigManager, enrollment: Option<PathBuf>, config: Option<PathBuf>) -> Result<ImportOutcome> {
++    // --- 1. Locate the official enrollment file ---
++    let enrollment_path = match enrollment {
++        Some(p) => p,
++        None => {
++            let mut found = None;
++            for dir in official_enrollment_dirs() {
++                if dir.is_dir() {
++                    if let Ok(p) = newest_json(&dir, None) {
++                        found = Some(p);
++                        break;
++                    }
++                }
++            }
++            found.context(
++                "Could not auto-detect an official Cisco Secure Client enrollment. \
++                 Install/register the official client, or pass --enrollment <path>.",
++            )?
++        }
++    };
++
++    let raw = fs::read_to_string(&enrollment_path)
++        .with_context(|| format!("Failed to read {:?}", enrollment_path))?;
++    // Tolerate a UTF-8 BOM if present.
++    let raw = raw.trim_start_matches('\u{feff}');
++    let v: Value = serde_json::from_str(raw)
++        .with_context(|| format!("Failed to parse official enrollment JSON {:?}", enrollment_path))?;
++
++    // --- 2. Map fields into our EnrollmentState ---
++    let org_id = required_string(&v, "org_id")?;
++    let user_id = required_string(&v, "user_id")?;
++    let ztna_device_id = required_string(&v, "ztna_device_id")?;
++    let config_sync_url = required_string(&v, "config_sync_url")?;
++
++    // client cert/key files are intentionally cleared so the data plane and
++    // ConfigSync fall back to the Windows certificate-store identity.
++    let state = EnrollmentState {
++        org_id: org_id.clone(),
++        duo_device_id: flexible_string(&v, "duo_device_id"),
++        ztna_device_id: ztna_device_id.clone(),
++        dha_base_url: flexible_string(&v, "dha_base_url"),
++        user_id: user_id.clone(),
++        label: flexible_string(&v, "label")
++            .or_else(|| Some(format!("Imported from official Cisco Secure Client"))),
++        enrollment_type: flexible_string(&v, "type")
++            .or_else(|| Some("CiscoSecureAccess".to_string())),
++        local_uid: flexible_string(&v, "local_uid"),
++        enrollment_time: flexible_string(&v, "enrollment_time"),
++        config_sync_url: config_sync_url.clone(),
++        config_etag: flexible_string(&v, "config_etag"),
++        config_hash: flexible_string(&v, "config_hash"),
++        config_sync_interval: flexible_string(&v, "config_sync_interval"),
++        last_config_sync_success_time: flexible_string(&v, "last_config_sync_success_time"),
++        choice_id: flexible_string(&v, "choice_id"),
++        certificate_expiration_time: flexible_string(&v, "certificate_expiration_time"),
++        certificate_state: flexible_string(&v, "certificate_state")
++            .or_else(|| Some("Ok".to_string())),
++        client_cert_file: None,
++        client_key_file: None,
++        acme_dir_url: flexible_string(&v, "acme_dir_url"),
++        client_cert_alias: flexible_string(&v, "client_cert_alias"),
++        os_profile: Some("windows".to_string()),
++        cert_source: Some("windows-store".to_string()),
++    };
++
++    // --- 3. Verify the certificate-store identity exists for this device ---
++    let cert_fingerprint = verify_store_identity(&ztna_device_id)?;
++
++    // --- 4. Save enrollment.json locally ---
++    mgr.save_enrollment(&state)
++        .context("Failed to save imported enrollment.json")?;
++
++    // --- 5. Import the official cached ztnaConfig into local ztna_config.json ---
++    let mut config_source = None;
++    let mut resource_count = 0usize;
++    let config_path = match config {
++        Some(p) => Some(p),
++        None => {
++            let stem = enrollment_path
++                .file_stem()
++                .and_then(|s| s.to_str())
++                .map(|s| s.to_string());
++            let mut found = None;
++            for dir in official_enrollment_dirs() {
++                let cached = dir.join("cached_configs");
++                if cached.is_dir() {
++                    if let Ok(p) = newest_json(&cached, stem.as_deref()) {
++                        found = Some(p);
++                        break;
++                    }
++                }
++            }
++            found
++        }
++    };
++
++    if let Some(cp) = config_path {
++        let craw = fs::read_to_string(&cp)
++            .with_context(|| format!("Failed to read official config {:?}", cp))?;
++        let craw = craw.trim_start_matches('\u{feff}');
++        let wrapper: ZtnaConfigWrapper = serde_json::from_str(craw)
++            .with_context(|| format!("Failed to parse official ztnaConfig {:?}", cp))?;
++        resource_count = wrapper.ztna_config.resource_configs.len();
++        mgr.save_ztna_config(&wrapper.ztna_config)
++            .context("Failed to save imported ztna_config.json")?;
++        config_source = Some(cp);
++    }
++
++    Ok(ImportOutcome {
++        enrollment_source: enrollment_path,
++        config_source,
++        org_id,
++        user_id,
++        ztna_device_id,
++        cert_fingerprint,
++        resource_count,
++    })
++}
+diff --git a/src/control/mod.rs b/src/control/mod.rs
+index 31a3281..c7132fc 100644
+--- a/src/control/mod.rs
++++ b/src/control/mod.rs
+@@ -1,5 +1,6 @@
+ pub mod browser;
+ pub mod enroll;
++pub mod import_official;
+ pub mod sync;
+ pub mod system_check;
+ pub mod update_check;
+diff --git a/src/crypto/cng_sign.rs b/src/crypto/cng_sign.rs
+new file mode 100644
+index 0000000..6e2ef3d
+--- /dev/null
++++ b/src/crypto/cng_sign.rs
+@@ -0,0 +1,298 @@
++//! CNG (NCrypt) signing for the Duo `registration_signature` and for DPoP
++//! proofs whose key is bound server-side to the CNG container public key.
++//!
++//! Protocol reference (IL analysis of DuoDeviceHealthLibrary, 2026):
++//! Duo Desktop CryptoService computes `registration_signature` via
++//! `SignWithKspKeypair(enrollKeypairName, payloadBytes)`:
++//! - key:  ECDSA P-256 persisted key from "Microsoft Software Key Storage
++//!   Provider" (ECDsaAdapter ctor: CngKey.Open(SoftwareKSP, name,
++//!   MachineKey fallback UserKey)),
++//! - digest: SHA-256(SHA-256(payload)) (ComputeSha256Hash + ECDsaCng.SignData
++//!   re-hash),
++//! - encoding: r||s exported as ASN.1 DER, then standard base64.
++//!
++//! Both `device_signature` (TPM computer key, double SHA-256) and
++//! `registration_signature` (this module) cover the same payload bytes.
++
++use anyhow::{bail, Context, Result};
++
++pub const MS_KEY_STORAGE_PROVIDER: &str = "Microsoft Software Key Storage Provider";
++pub const MS_PLATFORM_CRYPTO_PROVIDER: &str = "Microsoft Platform Crypto Provider";
++
++/// Open a KSP key: machine scope first, then user scope. Returns (prov, key).
++#[cfg(windows)]
++use windows_sys::Win32::Security::Cryptography::{
++    NCRYPT_KEY_HANDLE, NCRYPT_PROV_HANDLE,
++};
++
++#[cfg(windows)]
++unsafe fn ncrypt_open_key_any_scope(
++    provider: &str,
++    key_name: &str,
++) -> Result<(NCRYPT_PROV_HANDLE, NCRYPT_KEY_HANDLE)> {
++    use windows_sys::Win32::Security::Cryptography::{
++        NCryptFreeObject, NCryptOpenKey, NCryptOpenStorageProvider, NCRYPT_FLAGS,
++        NCRYPT_MACHINE_KEY_FLAG,
++    };
++    let provider_name: Vec<u16> = provider
++        .encode_utf16()
++        .chain(std::iter::once(0))
++        .collect();
++    let mut prov: NCRYPT_PROV_HANDLE = 0;
++    let st = NCryptOpenStorageProvider(&mut prov, provider_name.as_ptr(), 0);
++    if st != 0 {
++        bail!("NCryptOpenStorageProvider({provider}) failed: {st:#x}");
++    }
++
++    let key_name_w: Vec<u16> = key_name.encode_utf16().chain(std::iter::once(0)).collect();
++    let mut key: NCRYPT_KEY_HANDLE = 0;
++    // CryptoService tries the machine scope first, then user scope.
++    let mut st =
++        NCryptOpenKey(prov, &mut key, key_name_w.as_ptr(), 0, NCRYPT_MACHINE_KEY_FLAG);
++    if st != 0 {
++        st = NCryptOpenKey(prov, &mut key, key_name_w.as_ptr(), 0, 0 as NCRYPT_FLAGS);
++    }
++    if st != 0 {
++        let _ = NCryptFreeObject(prov);
++        bail!("NCryptOpenKey({key_name}) in {provider} failed: {st:#x}");
++    }
++    Ok((prov, key))
++}
++
++/// Sign a pre-computed digest with the ECDSA P-256 KSP key `key_name`,
++/// returning the bare fixed-size `r||s` pair (64 bytes for P-256).
++#[cfg(windows)]
++pub fn sign_ecdsa_digest_raw(key_name: &str, digest: &[u8]) -> Result<Vec<u8>> {
++    sign_ecdsa_digest_raw_prov(key_name, digest, MS_KEY_STORAGE_PROVIDER)
++}
++
++/// Same as [`sign_ecdsa_digest_raw`] but with an explicit KSP provider name
++/// (e.g. "Microsoft Platform Crypto Provider" for TPM-backed official keys).
++#[cfg(windows)]
++pub fn sign_ecdsa_digest_raw_prov(
++    key_name: &str,
++    digest: &[u8],
++    provider: &str,
++) -> Result<Vec<u8>> {
++    use windows_sys::Win32::Security::Cryptography::{
++        NCryptFreeObject, NCryptSignHash, NCRYPT_FLAGS, NCRYPT_SILENT_FLAG,
++    };
++
++    unsafe {
++        let (prov, key) = ncrypt_open_key_any_scope(provider, key_name)?;
++
++        // Size query, then sign. ECDSA needs no padding info (NULL).
++        let mut sig_len: u32 = 0;
++        let flags: NCRYPT_FLAGS = NCRYPT_SILENT_FLAG;
++        let st = NCryptSignHash(
++            key,
++            std::ptr::null(),
++            digest.as_ptr(),
++            digest.len() as u32,
++            std::ptr::null_mut(),
++            0,
++            &mut sig_len,
++            flags,
++        );
++        if st != 0 {
++            let _ = NCryptFreeObject(key);
++            let _ = NCryptFreeObject(prov);
++            bail!("NCryptSignHash (size query) failed: {st:#x}");
++        }
++
++        let mut sig_blob = vec![0u8; sig_len as usize];
++        let mut out_len: u32 = 0;
++        let st = NCryptSignHash(
++            key,
++            std::ptr::null(),
++            digest.as_ptr(),
++            digest.len() as u32,
++            sig_blob.as_mut_ptr(),
++            sig_len,
++            &mut out_len,
++            flags,
++        );
++        let _ = NCryptFreeObject(key);
++        let _ = NCryptFreeObject(prov);
++        if st != 0 {
++            bail!("NCryptSignHash failed: {st:#x}");
++        }
++        sig_blob.truncate(out_len as usize);
++
++        match parse_cng_ecdsa_signature(&sig_blob) {
++            Some((r, s)) => {
++                let mut out = Vec::with_capacity(r.len() + s.len());
++                out.extend_from_slice(&r);
++                out.extend_from_slice(&s);
++                Ok(out)
++            }
++            None if sig_blob.len() == 2 * 32 => {
++                // NCryptSignHash may return the bare fixed-size r||s pair
++                // instead of the BCRYPT_ECDSA_SIGNATURE blob.
++                tracing::debug!("CNG signature blob: bare 64-byte r||s");
++                Ok(sig_blob)
++            }
++            None => {
++                anyhow::bail!(
++                    "unexpected CNG ECDSA signature blob: len={} magic={:?}",
++                    sig_blob.len(),
++                    &sig_blob[..sig_blob.len().min(8)]
++                )
++            }
++        }
++    }
++}
++
++#[cfg(not(windows))]
++pub fn sign_ecdsa_digest_raw(_key_name: &str, _digest: &[u8]) -> Result<Vec<u8>> {
++    bail!("CNG signing is only available on Windows")
++}
++
++/// Sign a pre-computed digest, returning the ASN.1 DER encoded ECDSA signature.
++///
++/// Note: the digest must be exactly what the verifier feeds to the ECDSA
++/// verify operation. Duo's convention (verified from IL) is
++/// `SHA256(SHA256(payload))` — see `register_duo_device`.
++#[cfg(windows)]
++pub fn sign_ecdsa_digest_der(key_name: &str, digest: &[u8]) -> Result<Vec<u8>> {
++    let raw = sign_ecdsa_digest_raw(key_name, digest)?;
++    let (r, s) = raw
++        .split_at_checked(raw.len() / 2)
++        .map(|(r, s)| (r.to_vec(), s.to_vec()))
++        .context("CNG raw signature must be even length")?;
++    Ok(der_encode_ecdsa_signature(&r, &s))
++}
++
++#[cfg(not(windows))]
++pub fn sign_ecdsa_digest_der(_key_name: &str, _digest: &[u8]) -> Result<Vec<u8>> {
++    bail!("CNG signing is only available on Windows")
++}
++
++/// Export the public key coordinates `(x, y)` of the ECDSA P-256 KSP key
++/// `key_name` (each 32 bytes, big-endian) via `NCryptExportKey`.
++#[cfg(windows)]
++pub fn export_pubkey_coords(key_name: &str) -> Result<(Vec<u8>, Vec<u8>)> {
++    export_pubkey_coords_prov(key_name, MS_KEY_STORAGE_PROVIDER)
++}
++
++/// Same as [`export_pubkey_coords`] with an explicit KSP provider name.
++#[cfg(windows)]
++pub fn export_pubkey_coords_prov(
++    key_name: &str,
++    provider: &str,
++) -> Result<(Vec<u8>, Vec<u8>)> {
++    use windows_sys::Win32::Security::Cryptography::{
++        NCryptExportKey, NCryptFreeObject, NCRYPT_FLAGS, NCRYPT_KEY_HANDLE,
++        NCRYPT_PROV_HANDLE,
++    };
++
++    unsafe {
++        let (prov, key) = ncrypt_open_key_any_scope(provider, key_name)?;
++
++        let blob_type: Vec<u16> = "ECCPUBLICBLOB".encode_utf16().chain(std::iter::once(0)).collect();
++
++        let mut blob_len: u32 = 0;
++        let st = NCryptExportKey(
++            key,
++            0,
++            blob_type.as_ptr(),
++            std::ptr::null(),
++            std::ptr::null_mut(),
++            0,
++            &mut blob_len,
++            0 as NCRYPT_FLAGS,
++        );
++        if st != 0 {
++            let _ = NCryptFreeObject(key);
++            let _ = NCryptFreeObject(prov);
++            bail!("NCryptExportKey (size query) failed: {st:#x}");
++        }
++
++        let mut blob = vec![0u8; blob_len as usize];
++        let mut out_len: u32 = 0;
++        let st = NCryptExportKey(
++            key,
++            0,
++            blob_type.as_ptr(),
++            std::ptr::null(),
++            blob.as_mut_ptr(),
++            blob_len,
++            &mut out_len,
++            0 as NCRYPT_FLAGS,
++        );
++        let _ = NCryptFreeObject(key);
++        let _ = NCryptFreeObject(prov);
++        if st != 0 {
++            bail!("NCryptExportKey failed: {st:#x}");
++        }
++        blob.truncate(out_len as usize);
++
++        // ECC public blob: magic "ECS1" (4 bytes), cbKey (u32 LE), then X and
++        // Y, each cbKey bytes big-endian.
++        if blob.len() < 8 || &blob[0..4] != b"ECS1" {
++            bail!("unexpected ECC public blob: len={}", blob.len());
++        }
++        let cb = u32::from_le_bytes([blob[4], blob[5], blob[6], blob[7]]) as usize;
++        if blob.len() < 8 + 2 * cb {
++            bail!("truncated ECC public blob: len={} cb={cb}", blob.len());
++        }
++        Ok((blob[8..8 + cb].to_vec(), blob[8 + cb..8 + 2 * cb].to_vec()))
++    }
++}
++
++#[cfg(not(windows))]
++pub fn export_pubkey_coords(_key_name: &str) -> Result<(Vec<u8>, Vec<u8>)> {
++    bail!("CNG key export is only available on Windows")
++}
++
++/// Parse a `BCRYPT_ECDSA_SIGNATURE` blob: magic "ECS1" (4 bytes),
++/// `cbSignature` (u32 LE), then `r` and `s`, each `cbSignature` bytes.
++#[cfg(windows)]
++fn parse_cng_ecdsa_signature(blob: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
++    if blob.len() < 8 || &blob[0..4] != b"ECS1" {
++        return None;
++    }
++    let cb = u32::from_le_bytes([blob[4], blob[5], blob[6], blob[7]]) as usize;
++    if blob.len() < 8 + 2 * cb {
++        return None;
++    }
++    Some((blob[8..8 + cb].to_vec(), blob[8 + cb..8 + 2 * cb].to_vec()))
++}
++
++/// Minimal ASN.1 DER encoder for `SEQUENCE { INTEGER r, INTEGER s }`.
++fn der_encode_ecdsa_signature(r: &[u8], s: &[u8]) -> Vec<u8> {
++    fn der_integer(v: &[u8]) -> Vec<u8> {
++        // strip leading zeros
++        let mut i = 0;
++        while i < v.len() - 1 && v[i] == 0 {
++            i += 1;
++        }
++        let v = &v[i..];
++        let mut out = Vec::with_capacity(v.len() + 3);
++        if v[0] & 0x80 != 0 {
++            out.push(0x00);
++        }
++        out.extend_from_slice(v);
++        let len = out.len();
++        let mut whole = vec![0x02];
++        if len >= 0x80 {
++            whole.push(0x81);
++        }
++        whole.push(len as u8);
++        whole.extend_from_slice(&out);
++        whole
++    }
++
++    let r_int = der_integer(r);
++    let s_int = der_integer(s);
++    let body_len = r_int.len() + s_int.len();
++
++    let mut out = vec![0x30];
++    if body_len >= 0x80 {
++        out.push(0x81);
++    }
++    out.push(body_len as u8);
++    out.extend_from_slice(&r_int);
++    out.extend_from_slice(&s_int);
++    out
++}
+diff --git a/src/crypto/mod.rs b/src/crypto/mod.rs
+index 4b0cced..363940e 100644
+--- a/src/crypto/mod.rs
++++ b/src/crypto/mod.rs
+@@ -1,5 +1,13 @@
+ pub mod acme;
+ pub mod dpop;
++#[cfg(target_os = "windows")]
++pub mod schannel_identity;
++#[cfg(target_os = "windows")]
++pub mod rustls_cng;
++#[cfg(target_os = "windows")]
++pub mod tpm_sign;
++#[cfg(target_os = "windows")]
++pub mod cng_sign;
+ 
+ use anyhow::{Context, Result};
+ #[cfg(target_os = "linux")]
+@@ -57,6 +65,13 @@ extern "C" {
+ #[cfg(target_os = "linux")]
+ const OSSL_STORE_INFO_PKEY: c_int = 4;
+ 
++/// Type-erased async IO stream used to unify the OpenSSL, rustls and Schannel
++/// TLS backends. `tokio_openssl::SslStream`, `tokio_rustls::client::TlsStream`
++/// and `tokio_schannel::TlsStream` all implement
++/// `AsyncRead + AsyncWrite + Send + Unpin`.
++pub trait AsyncIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
++impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> AsyncIo for T {}
++
+ pub struct TlsConfig {
+     pub cert_path: Option<std::path::PathBuf>,
+     pub key_path: Option<std::path::PathBuf>,
+@@ -481,7 +496,9 @@ pub fn create_ssl_connector(config: &TlsConfig) -> Result<SslConnector> {
+     }
+ 
+     // Load Client Key
+-    #[allow(unused_mut, unused_assignments)]
++    // `key_loaded` is only read by the Linux TPM/PKCS#11 fallback below; keep it
++    // cfg-gated so Windows builds have no dead variable.
++    #[cfg(target_os = "linux")]
+     let mut key_loaded = false;
+     if let Some(ref key_path) = config.key_path {
+         if key_path.exists() {
+@@ -489,7 +506,10 @@ pub fn create_ssl_connector(config: &TlsConfig) -> Result<SslConnector> {
+                 .set_private_key_file(key_path, SslFiletype::PEM)
+                 .with_context(|| format!("Failed to load client private key from {:?}", key_path))?;
+             tracing::info!("Loaded client private key from {:?}", key_path);
+-            key_loaded = true;
++            #[cfg(target_os = "linux")]
++            {
++                key_loaded = true;
++            }
+         }
+     }
+ 
+diff --git a/src/crypto/rustls_cng.rs b/src/crypto/rustls_cng.rs
+new file mode 100644
+index 0000000..9333bac
+--- /dev/null
++++ b/src/crypto/rustls_cng.rs
+@@ -0,0 +1,415 @@
++//! Windows-only mTLS identity: rustls TLS stack + CNG-backed client auth.
++//!
++//! Windows Schannel fails against the Cisco ZPC proxy with
++//! `SEC_E_DECRYPT_FAILURE` (0x80090330) while processing TLS 1.3
++//! post-handshake messages, even though the same TPM-backed certificate does a
++//! full mTLS round trip against a local `openssl s_server`. To bypass that
++//! platform bug we drive TLS with rustls instead.
++//!
++//! The official Cisco Secure Client certificate's private key is TPM-protected
++//! and cannot be exported into a PEM file, so client authentication is done in
++//! place: the TLS `CertificateVerify` payload is hashed here and signed by the
++//! CNG key handle via `NCryptSignHash`. The certificate uses an **ECC** key
++//! (OID 1.2.840.10045.2.1), so no RSA padding info is used.
++
++use anyhow::{anyhow, bail, Context, Result};
++use rustls::pki_types::{CertificateDer, ServerName};
++use rustls::sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey};
++use rustls::{ClientConfig, RootCertStore, SignatureAlgorithm, SignatureScheme};
++use schannel::cert_context::{CertContext, PrivateKey};
++use schannel::cert_store::CertStore;
++use schannel::RawPointer;
++use sha2::{Digest, Sha256, Sha384, Sha512};
++use std::fmt;
++use std::sync::Arc;
++use tokio::net::TcpStream;
++use tokio_rustls::client::TlsStream;
++use windows_sys::Win32::Security::Cryptography::{
++    NCryptFreeObject, NCryptSignHash, NCRYPT_KEY_HANDLE,
++};
++
++/// EC curve of the ZTNA certificate. Determines the hash and the TLS
++/// `SignatureScheme` used for the CertificateVerify signature.
++#[derive(Clone, Copy, Debug)]
++enum EcCurve {
++    P256,
++    P384,
++    P521,
++}
++
++impl EcCurve {
++    fn scheme(self) -> SignatureScheme {
++        match self {
++            EcCurve::P256 => SignatureScheme::ECDSA_NISTP256_SHA256,
++            EcCurve::P384 => SignatureScheme::ECDSA_NISTP384_SHA384,
++            EcCurve::P521 => SignatureScheme::ECDSA_NISTP521_SHA512,
++        }
++    }
++
++    fn hash(self, message: &[u8]) -> Vec<u8> {
++        match self {
++            EcCurve::P256 => Sha256::digest(message).to_vec(),
++            EcCurve::P384 => Sha384::digest(message).to_vec(),
++            EcCurve::P521 => Sha512::digest(message).to_vec(),
++        }
++    }
++
++    /// Length of a P1363 (raw r||s) ECDSA signature for this curve.
++    fn raw_sig_len(self) -> usize {
++        match self {
++            EcCurve::P256 => 64,
++            EcCurve::P384 => 96,
++            EcCurve::P521 => 132,
++        }
++    }
++}
++
++/// Detect the certificate's EC curve from its SubjectPublicKeyInfo.
++fn detect_curve(cert: &CertContext) -> Result<EcCurve> {
++    let x = openssl::x509::X509::from_der(cert.to_der())
++        .context("Failed to parse ZTNA certificate DER")?;
++    let pkey = x
++        .public_key()
++        .context("Failed to read ZTNA certificate public key")?;
++    let ec = pkey
++        .ec_key()
++        .context("ZTNA certificate public key is not an EC key")?;
++    let name = ec
++        .group()
++        .curve_name()
++        .and_then(|n| n.short_name().ok())
++        .unwrap_or("");
++    match name {
++        "prime256v1" | "secp256r1" => Ok(EcCurve::P256),
++        "secp384r1" => Ok(EcCurve::P384),
++        "secp521r1" => Ok(EcCurve::P521),
++        other => bail!("Unsupported EC curve '{}' on ZTNA certificate", other),
++    }
++}
++
++/// Encode a positive integer as an ASN.1 DER INTEGER body (minimal, with a
++/// leading 0x00 when the high bit is set).
++fn der_integer(b: &[u8]) -> Vec<u8> {
++    let mut start = 0;
++    while start < b.len() && b[start] == 0 {
++        start += 1;
++    }
++    let mut v = if start < b.len() {
++        b[start..].to_vec()
++    } else {
++        vec![0]
++    };
++    if v[0] & 0x80 != 0 {
++        v.insert(0, 0);
++    }
++    v
++}
++
++/// True when the buffer already looks like a DER `SEQUENCE { r, s }`.
++fn is_der_ecdsa(sig: &[u8]) -> bool {
++    if sig.len() < 2 || sig[0] != 0x30 {
++        return false;
++    }
++    let len_byte = sig[1] as usize;
++    if len_byte < 0x80 {
++        sig.len() == len_byte + 2
++    } else if len_byte == 0x81 && sig.len() >= 3 {
++        sig.len() == sig[2] as usize + 3
++    } else {
++        false
++    }
++}
++
++/// Convert a P1363 raw `r||s` signature into the DER SEQUENCE form that TLS
++/// requires for ECDSA CertificateVerify signatures.
++fn raw_ecdsa_to_der(raw: &[u8], expected: usize) -> Result<Vec<u8>> {
++    if raw.len() != expected {
++        bail!(
++            "Unexpected CNG ECDSA signature length {} (expected {} for P1363 r||s)",
++            raw.len(),
++            expected
++        );
++    }
++    let half = raw.len() / 2;
++    let r = der_integer(&raw[..half]);
++    let s = der_integer(&raw[half..]);
++    let body_len = 2 + r.len() + 2 + s.len();
++
++    let mut out = Vec::with_capacity(body_len + 3);
++    out.push(0x30);
++    if body_len < 0x80 {
++        out.push(body_len as u8);
++    } else {
++        out.push(0x81);
++        out.push(body_len as u8);
++    }
++    out.push(0x02);
++    out.push(r.len() as u8);
++    out.extend_from_slice(&r);
++    out.push(0x02);
++    out.push(s.len() as u8);
++    out.extend_from_slice(&s);
++    Ok(out)
++}
++
++/// Hash `message` with the curve's digest and sign the hash in place with the
++/// CNG key. For ECC keys `NCryptSignHash` takes no padding info and `flags=0`;
++/// the returned signature is normalized to DER for TLS.
++fn sign_with_cng(handle: NCRYPT_KEY_HANDLE, curve: EcCurve, message: &[u8]) -> Result<Vec<u8>> {
++    let hash = curve.hash(message);
++
++    let mut buf = vec![0u8; 1024];
++    let mut written: u32 = 0;
++    let status = unsafe {
++        NCryptSignHash(
++            handle,
++            std::ptr::null(),
++            hash.as_ptr(),
++            hash.len() as u32,
++            buf.as_mut_ptr(),
++            buf.len() as u32,
++            &mut written,
++            0,
++        )
++    };
++    if status != 0 {
++        bail!(
++            "NCryptSignHash (ECDSA) failed with status 0x{:08X}",
++            status as u32
++        );
++    }
++    buf.truncate(written as usize);
++
++    tracing::debug!(
++        "CNG ECDSA signature: curve={:?} hash_len={} sig_len={} first=0x{:02X}",
++        curve,
++        hash.len(),
++        buf.len(),
++        buf.first().copied().unwrap_or(0)
++    );
++
++    if is_der_ecdsa(&buf) {
++        Ok(buf)
++    } else {
++        raw_ecdsa_to_der(&buf, curve.raw_sig_len())
++    }
++}
++
++#[derive(Debug)]
++struct CngSigner {
++    handle: NCRYPT_KEY_HANDLE,
++    curve: EcCurve,
++}
++
++impl Signer for CngSigner {
++    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
++        sign_with_cng(self.handle, self.curve, message).map_err(|e| {
++            rustls::Error::General(format!("CNG client-auth signing failed: {e:#}"))
++        })
++    }
++
++    fn scheme(&self) -> SignatureScheme {
++        self.curve.scheme()
++    }
++}
++
++/// A rustls `SigningKey` backed by a CNG key handle (usually a TPM /
++/// Platform Crypto Provider key). The handle is owned and released here.
++pub struct CngSigningKey {
++    handle: NCRYPT_KEY_HANDLE,
++    curve: EcCurve,
++    fingerprint: String,
++}
++
++impl fmt::Debug for CngSigningKey {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("CngSigningKey")
++            .field("fingerprint", &self.fingerprint)
++            .field("curve", &self.curve)
++            .finish()
++    }
++}
++
++impl Drop for CngSigningKey {
++    fn drop(&mut self) {
++        if self.handle != 0 {
++            unsafe {
++                NCryptFreeObject(self.handle);
++            }
++        }
++    }
++}
++
++// CNG key handles are process-wide handles usable from any thread; rustls
++// requires `SigningKey: Send + Sync`.
++unsafe impl Send for CngSigningKey {}
++unsafe impl Sync for CngSigningKey {}
++
++impl SigningKey for CngSigningKey {
++    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
++        let scheme = self.curve.scheme();
++        if offered.contains(&scheme) {
++            Some(Box::new(CngSigner {
++                handle: self.handle,
++                curve: self.curve,
++            }))
++        } else {
++            None
++        }
++    }
++
++    fn algorithm(&self) -> SignatureAlgorithm {
++        SignatureAlgorithm::ECDSA
++    }
++}
++
++/// Acquire the CNG private-key handle of the certificate. Ownership is
++/// transferred to the caller (see `CngSigningKey::drop`).
++fn acquire_cng_handle(cert: &CertContext) -> Result<NCRYPT_KEY_HANDLE> {
++    let key = cert
++        .private_key()
++        .acquire()
++        .context("Failed to acquire the private key handle of the ZTNA certificate")?;
++    match key {
++        PrivateKey::NcryptKey(nk) => {
++            let handle = unsafe { RawPointer::as_ptr(&nk) } as usize as NCRYPT_KEY_HANDLE;
++            // Prevent NcryptKey's Drop from freeing the handle before the
++            // rustls configuration is done with it.
++            std::mem::forget(nk);
++            Ok(handle)
++        }
++        PrivateKey::CryptProv(_) => bail!(
++            "ZTNA certificate uses a legacy CryptoAPI (CAPI) provider, not CNG; \
++             in-place signing requires a CNG key handle"
++        ),
++    }
++}
++
++/// Build the client certificate chain (leaf + intermediates) as DER.
++fn client_cert_chain(cert: &CertContext) -> Vec<CertificateDer<'static>> {
++    let mut chain = vec![CertificateDer::from(cert.to_der().to_vec())];
++
++    let mut issuer_der = openssl::x509::X509::from_der(cert.to_der())
++        .ok()
++        .and_then(|x| x.issuer_name().to_der().ok());
++
++    if let Ok(store) = CertStore::open_local_machine("CA") {
++        for _ in 0..4 {
++            let Some(issuer) = issuer_der.clone() else { break };
++            let mut next: Option<(Vec<u8>, Vec<u8>)> = None;
++            for ca in store.certs() {
++                let Ok(x) = openssl::x509::X509::from_der(ca.to_der()) else {
++                    continue;
++                };
++                let Ok(subject) = x.subject_name().to_der() else {
++                    continue;
++                };
++                if subject != issuer {
++                    continue;
++                }
++                let Ok(next_issuer) = x.issuer_name().to_der() else {
++                    continue;
++                };
++                if next_issuer == subject {
++                    // Self-signed root: stop here, roots are not sent on the wire.
++                    break;
++                }
++                next = Some((ca.to_der().to_vec(), next_issuer));
++                break;
++            }
++            match next {
++                Some((der, next_issuer)) => {
++                    chain.push(CertificateDer::from(der));
++                    issuer_der = Some(next_issuer);
++                }
++                None => break,
++            }
++        }
++    }
++    chain
++}
++
++/// Trust anchors: Mozilla WebPKI roots plus the Windows system root stores, so
++/// the Cisco proxy chain validates the same way it did under Schannel.
++fn root_store() -> Result<RootCertStore> {
++    let mut roots = RootCertStore::empty();
++    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
++
++    for store in [
++        CertStore::open_local_machine("ROOT"),
++        CertStore::open_current_user("ROOT"),
++    ] {
++        if let Ok(store) = store {
++            for c in store.certs() {
++                let _ = roots.add(CertificateDer::from(c.to_der().to_vec()));
++            }
++        }
++    }
++
++    if roots.len() == 0 {
++        bail!("No trusted root certificates available for rustls");
++    }
++    Ok(roots)
++}
++
++/// Build a rustls `ClientConfig` that presents the official certificate and
++/// signs client auth with its CNG key.
++pub fn client_config(alpn: &[u8]) -> Result<ClientConfig> {
++    let cert = crate::crypto::schannel_identity::find_ztna_cert(None)?;
++    let fingerprint = crate::crypto::schannel_identity::cert_fingerprint_hex(&cert);
++    let curve = detect_curve(&cert)?;
++    tracing::info!("ZTNA client identity: EC curve {:?}, cert {}", curve, fingerprint);
++    let handle = acquire_cng_handle(&cert)?;
++    let chain = client_cert_chain(&cert);
++    let roots = root_store()?;
++
++    // `with_client_auth_cert` only accepts a decodable PrivateKeyDer, so build
++    // a CertifiedKey around our CNG SigningKey and install it via a resolver.
++    let key: Arc<dyn SigningKey> = Arc::new(CngSigningKey {
++        handle,
++        curve,
++        fingerprint,
++    });
++    let certified = SingleCertAndKey::from(CertifiedKey::new(chain, key));
++
++    let provider = Arc::new(rustls::crypto::ring::default_provider());
++    let mut cfg = ClientConfig::builder_with_provider(provider)
++        .with_safe_default_protocol_versions()
++        .context("Failed to select rustls protocol versions")?
++        .with_root_certificates(roots)
++        .with_client_cert_resolver(Arc::new(certified));
++    cfg.alpn_protocols = vec![alpn.to_vec()];
++    Ok(cfg)
++}
++
++/// Verify that the store identity is usable for in-place client-auth signing.
++/// Returns `(fingerprint, detail)`; a real ECDSA signature is produced (and
++/// discarded) so this also exercises the CNG key handle end to end.
++pub fn verify_identity() -> Result<(String, String)> {
++    let cert = crate::crypto::schannel_identity::find_ztna_cert(None)?;
++    let fingerprint = crate::crypto::schannel_identity::cert_fingerprint_hex(&cert);
++    let curve = detect_curve(&cert)?;
++    let handle = acquire_cng_handle(&cert)?;
++    let key = CngSigningKey {
++        handle,
++        curve,
++        fingerprint: fingerprint.clone(),
++    };
++    let sig = sign_with_cng(key.handle, curve, b"open-cisco-zta identity probe")?;
++    Ok((
++        fingerprint,
++        format!("{:?} / {} byte DER ECDSA signature", curve, sig.len()),
++    ))
++}
++
++/// Establish an async mTLS connection over an already-connected TCP stream.
++pub async fn connect(host: &str, tcp: TcpStream, alpn: &[u8]) -> Result<TlsStream<TcpStream>> {
++    let cfg = client_config(alpn)?;
++    let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
++    let domain = ServerName::try_from(host.to_string())
++        .map_err(|_| anyhow!("Invalid TLS server name: {host}"))?;
++    connector
++        .connect(domain, tcp)
++        .await
++        .context("rustls mTLS handshake with Cisco proxy failed")
++}
+diff --git a/src/crypto/schannel_identity.rs b/src/crypto/schannel_identity.rs
+new file mode 100644
+index 0000000..2278383
+--- /dev/null
++++ b/src/crypto/schannel_identity.rs
+@@ -0,0 +1,336 @@
++//! Windows-only client identity backed by certificates stored in the Windows
++//! certificate store (typically the Cisco Secure Client ZTNA certificate whose
++//! private key is protected by the TPM / Platform Crypto Provider).
++//!
++//! The private key is *not exportable*, so it cannot be turned into a PEM file
++//! for OpenSSL. Instead we use Schannel (Windows' native TLS stack) which uses
++//! the key in place via CNG. This module locates the certificate, builds a
++//! Schannel client credential bound to it, and establishes an async TLS stream
++//! (via `tokio-schannel`) suitable for the HTTP/2 data plane and control plane.
++
++use anyhow::{bail, Context, Result};
++use schannel::cert_context::{CertContext, HashAlgorithm};
++use schannel::cert_store::CertStore;
++use schannel::schannel_cred::{Direction, SchannelCred};
++use schannel::tls_stream;
++use tokio::net::TcpStream;
++use tokio_schannel::{TlsConnector, TlsStream};
++
++/// Subject CN prefix of the Cisco ZTNA certificate.
++const ZTNA_CN_PREFIX: &str = "urn:cisco:sse:ztna:deviceid:";
++
++/// Locate a Cisco ZTNA client certificate in `LocalMachine\MY`.
++///
++/// When `device_id` is set, only a certificate whose subject CN ends with that
++/// device id is accepted; otherwise any ZTNA certificate is eligible. A
++/// currently time-valid certificate is preferred.
++pub fn find_ztna_cert(device_id: Option<&str>) -> Result<CertContext> {
++    let store = CertStore::open_local_machine("MY")
++        .context("Failed to open LocalMachine\\MY certificate store")?;
++
++    let mut best: Option<(CertContext, bool)> = None; // (cert, time_valid)
++
++    for cert in store.certs() {
++        // schannel has no subject-name accessor; parse the CN from DER via OpenSSL.
++        let cn = match openssl::x509::X509::from_der(cert.to_der()).ok().and_then(|x| {
++            x.subject_name()
++                .entries()
++                .find(|e| e.object().nid() == openssl::nid::Nid::COMMONNAME)
++                .and_then(|e| e.data().to_string().ok())
++        }) {
++            Some(cn) => cn,
++            None => continue,
++        };
++        if !cn.starts_with(ZTNA_CN_PREFIX) {
++            continue;
++        }
++        if let Some(id) = device_id {
++            if !cn.ends_with(id) {
++                continue;
++            }
++        }
++        let valid = cert.is_time_valid().unwrap_or(false);
++        match &best {
++            None => best = Some((cert, valid)),
++            Some((_, best_valid)) => {
++                if valid && !*best_valid {
++                    best = Some((cert, valid));
++                }
++            }
++        }
++    }
++
++    match best {
++        Some((cert, true)) => Ok(cert),
++        Some((_, false)) => bail!("Found a Cisco ZTNA certificate but it is not time-valid"),
++        None => match device_id {
++            Some(id) => bail!(
++                "No Cisco ZTNA certificate for device id {} found in LocalMachine\\MY",
++                id
++            ),
++            None => bail!("No Cisco ZTNA certificate found in LocalMachine\\MY"),
++        },
++    }
++}
++
++/// Build a Schannel client credential bound to the given certificate.
++///
++/// No protocol restriction is applied (Windows negotiates TLS 1.2/1.3). An
++/// explicit TLS 1.2 restriction was observed to fail with
++/// `SEC_E_UNSUPPORTED_FUNCTION` for TPM-backed keys.
++pub fn client_credential(cert: CertContext) -> Result<SchannelCred> {
++    let mut builder = SchannelCred::builder();
++    builder.cert(cert);
++    builder
++        .acquire(Direction::Outbound)
++        .context("Failed to acquire Schannel client credential for ZTNA certificate")
++}
++
++/// Establish an async mTLS connection over an already-connected TCP stream,
++/// using a certificate-store identity and requesting the given ALPN protocol
++/// (e.g. `b"h2"` or `b"http/1.1"`).
++///
++/// The caller owns the TCP connection so that socket options (TCP_NODELAY,
++/// keepalive) applied before the TLS handshake are preserved — the TPM-backed
++/// handshake can be slow, so reusing the tuned socket matters.
++pub async fn connect(
++    cert: CertContext,
++    tcp: TcpStream,
++    host: &str,
++    alpn: &[u8],
++) -> Result<TlsStream<TcpStream>> {
++    let cred = client_credential(cert)?;
++    let mut builder = tls_stream::Builder::new();
++    builder.domain(host);
++    if !alpn.is_empty() {
++        builder.request_application_protocols(&[alpn]);
++    }
++    let mut connector = TlsConnector::new(builder);
++    connector
++        .connect(cred, tcp)
++        .await
++        .context("Schannel mTLS handshake with Cisco proxy failed")
++}
++
++/// Return whether a usable certificate-store identity is available.
++pub fn identity_available() -> bool {
++    find_ztna_cert(None).is_ok()
++}
++
++/// SHA-1 fingerprint as hex, for diagnostics.
++#[allow(dead_code)]
++pub fn cert_fingerprint_hex(cert: &CertContext) -> String {
++    match cert.fingerprint(HashAlgorithm::sha1()) {
++        Ok(f) => f.iter().map(|b| format!("{:02X}", b)).collect(),
++        Err(_) => String::new(),
++    }
++}
++
++/// Everything needed to drive an ACME ztna-c-renew renewal with the official
++/// client certificate: the leaf DER, its device id, and the CNG key
++/// container/provider that backs its (non-exportable) private key.
++pub struct ZtnaCngIdentity {
++    pub leaf_der: Vec<u8>,
++    pub device_id: String,
++    pub key_container: String,
++    pub key_provider: String,
++}
++
++#[cfg(windows)]
++pub fn locate_ztna_cng_identity(device_id: Option<&str>) -> Result<ZtnaCngIdentity> {
++    use windows_sys::Win32::Security::Cryptography::{
++        CertCloseStore, CertEnumCertificatesInStore, CertGetCertificateContextProperty,
++        CertOpenStore, CERT_KEY_PROV_INFO_PROP_ID, CERT_SYSTEM_STORE_LOCAL_MACHINE,
++        CRYPT_KEY_PROV_INFO,
++    };
++
++    fn wide(s: &str) -> Vec<u16> {
++        s.encode_utf16().chain(std::iter::once(0)).collect()
++    }
++    fn pwstr_to_string(p: *mut u16) -> String {
++        if p.is_null() {
++            return String::new();
++        }
++        unsafe {
++            let mut len = 0usize;
++            while *p.add(len) != 0 {
++                len += 1;
++            }
++            String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
++        }
++    }
++
++    // CERT_STORE_PROV_SYSTEM ("System") expects a UNICODE store name in pvPara
++    // (the ANSI-name variant is CERT_STORE_PROV_SYSTEM_A) restricted to the
++    // local-machine store location.
++    let store_name = wide("My");
++    let hstore = unsafe {
++        CertOpenStore(
++            b"System\0".as_ptr(),
++            0,
++            0usize, // HCRYPTPROV_LEGACY
++            CERT_SYSTEM_STORE_LOCAL_MACHINE,
++            store_name.as_ptr() as *const core::ffi::c_void,
++        )
++    };
++    if hstore.is_null() {
++        bail!("Failed to open LocalMachine\\MY store ({:x})", unsafe {
++            windows_sys::Win32::Foundation::GetLastError()
++        });
++    }
++
++    let mut best: Option<ZtnaCngIdentity> = None;
++
++    let mut ctx: *const windows_sys::Win32::Security::Cryptography::CERT_CONTEXT =
++        std::ptr::null();
++    loop {
++        ctx = unsafe { CertEnumCertificatesInStore(hstore, ctx) };
++        if ctx.is_null() {
++            break;
++        }
++
++        let (der, cn) = unsafe {
++            let der = std::slice::from_raw_parts((*ctx).pbCertEncoded, (*ctx).cbCertEncoded as usize)
++                .to_vec();
++            let cn = openssl::x509::X509::from_der(&der)
++                .ok()
++                .and_then(|x| {
++                    x.subject_name()
++                        .entries()
++                        .find(|e| e.object().nid() == openssl::nid::Nid::COMMONNAME)
++                        .and_then(|e| e.data().to_string().ok())
++                })
++                .unwrap_or_default();
++            (der, cn)
++        };
++
++        if !cn.starts_with(ZTNA_CN_PREFIX) {
++            continue;
++        }
++        if let Some(id) = device_id {
++            if !cn.ends_with(id) {
++                continue;
++            }
++        }
++
++        // CERT_KEY_PROV_INFO_PROP_ID -> CRYPT_KEY_PROV_INFO {container, provider}
++        let mut needed = 0u32;
++        let has_prop = unsafe {
++            CertGetCertificateContextProperty(
++                ctx,
++                CERT_KEY_PROV_INFO_PROP_ID,
++                std::ptr::null_mut(),
++                &mut needed,
++            )
++        };
++        if has_prop == 0 || needed == 0 {
++            continue;
++        }
++        let mut buf = vec![0u8; needed as usize];
++        let ok = unsafe {
++            CertGetCertificateContextProperty(
++                ctx,
++                CERT_KEY_PROV_INFO_PROP_ID,
++                buf.as_mut_ptr() as *mut core::ffi::c_void,
++                &mut needed,
++            )
++        };
++        if ok == 0 {
++            continue;
++        }
++        let info = unsafe { &*(buf.as_ptr() as *const CRYPT_KEY_PROV_INFO) };
++        let container = pwstr_to_string(info.pwszContainerName);
++        let provider = pwstr_to_string(info.pwszProvName);
++        if container.is_empty() {
++            continue;
++        }
++
++        let device = cn.trim_start_matches(ZTNA_CN_PREFIX).to_string();
++        let x = match openssl::x509::X509::from_der(&der) {
++            Ok(x) => x,
++            Err(_) => continue,
++        };
++        let now = openssl::asn1::Asn1Time::days_from_now(0).unwrap();
++        let time_valid = x.not_before() <= now && now <= x.not_after();
++        if !time_valid {
++            continue;
++        }
++
++        // Among time-valid candidates prefer the most recently issued one
++        // (largest notBefore): re-enrollment leaves several valid certificates
++        // in the store, and only the newest carries the identifiers of the
++        // enrollment that is still recognized server-side.
++        let prefer = match &best {
++            None => true,
++            Some(b) => match openssl::x509::X509::from_der(&b.leaf_der) {
++                Ok(b_x) => {
++                    x.not_before().partial_cmp(b_x.not_before())
++                        == Some(std::cmp::Ordering::Greater)
++                }
++                Err(_) => true,
++            },
++        };
++        if prefer {
++            best = Some(ZtnaCngIdentity {
++                leaf_der: der,
++                device_id: device,
++                key_container: container,
++                key_provider: provider,
++            });
++        }
++    }
++    unsafe { CertCloseStore(hstore, 0) };
++
++    match best {
++        Some(id) => Ok(id),
++        None => bail!("No Cisco ZTNA certificate with a CNG private key found in LocalMachine\\MY"),
++    }
++}
++
++/// Find the issuing (intermediate) certificate DER for the given leaf among
++/// the local-machine certificate stores. Cryptographic issuer verification
++/// first (`issued()`), with a subject/issuer DN-hash fallback.
++pub fn find_issuer_der(leaf_der: &[u8]) -> Result<Vec<u8>> {
++    use openssl::x509::X509VerifyResult;
++
++    let leaf = openssl::x509::X509::from_der(leaf_der)
++        .context("Failed to parse leaf certificate DER")?;
++
++    const STORES: &[&str] = &["CA", "MY", "Root"];
++    let mut dn_fallback: Option<Vec<u8>> = None;
++
++    for store_name in STORES {
++        let store = match CertStore::open_local_machine(store_name) {
++            Ok(s) => s,
++            Err(_) => continue,
++        };
++        for cert in store.certs() {
++            let der = cert.to_der().to_vec();
++            let cand = match openssl::x509::X509::from_der(&der) {
++                Ok(c) => c,
++                Err(_) => continue,
++            };
++            if cand == leaf {
++                continue;
++            }
++            // Strongest match: candidate actually signed the leaf.
++            if cand.issued(&leaf) == X509VerifyResult::OK {
++                return Ok(der);
++            }
++            // Fallback: candidate subject DN == leaf issuer DN (name-hash).
++            if dn_fallback.is_none()
++                && cand.subject_name_hash() == leaf.issuer_name_hash()
++            {
++                dn_fallback = Some(der);
++            }
++        }
++    }
++
++    match dn_fallback {
++        Some(d) => Ok(d),
++        None => bail!(
++            "No issuer certificate found in LocalMachine stores (CA/MY/Root); \
++             pass --intermediate-cert PEM manually"
++        ),
++    }
++}
+diff --git a/src/crypto/tpm_sign.rs b/src/crypto/tpm_sign.rs
+new file mode 100644
+index 0000000..13f2d48
+--- /dev/null
++++ b/src/crypto/tpm_sign.rs
+@@ -0,0 +1,383 @@
++//! Pure-Rust TPM 2.0 ECDSA signing via the Windows TBS API.
++//!
++//! Replaces the `duosign.exe` helper with an in-process implementation that
++//! reproduces, byte-for-byte, the TPM command chain Duo Desktop performs
++//! through TSS.Net (verified against the production SSE posture endpoint):
++//!
++//! 1. `TPM2_CreatePrimary(RH_OWNER, empty auth)` — deterministically rebuilds
++//!    Duo's storage primary from the owner seed (empty hierarchy auth; the
++//!    decompiled TSS.Net `TbsDevice.GetTpmAuth()` always returns `new byte[0]`).
++//!    Template: AES-128-CFB restricted-decrypt ECC P256, attrs
++//!    `FixedTPM|FixedParent|SensitiveDataOrigin|UserWithAuth|Restricted|Decrypt`.
++//! 2. `TPM2_Load(parent, privBlob, pubBlob)` — loads the device signing key
++//!    described by the Duo key blobs in `C:\ProgramData\Duo\Keys`.
++//! 3. `TPM2_Sign(key, SHA256(SHA256(payload)), NULL scheme, NULL ticket)`.
++//! 4. DER-encode `(r, s)` (minimal encoding with ASN.1 sign padding).
++//!
++//! All authorization sessions are empty password sessions (`PW` handle, empty
++//! auth), mirroring TSS.Net. The private key never leaves the TPM.
++
++use anyhow::{bail, Context, Result};
++
++// TPM constants (see TCG TPM2 spec Part 2/3 — wire codes cross-verified
++// against a byte dump of TSS.Net talking to the real Windows TPM).
++const ST_NO_SESSIONS: u16 = 0x8001;
++const ST_SESSIONS: u16 = 0x8002;
++const CC_CREATE_PRIMARY: u32 = 0x0000_0131;
++const CC_LOAD: u32 = 0x0000_0157;
++const CC_SIGN: u32 = 0x0000_015D;
++const CC_FLUSH_CONTEXT: u32 = 0x0000_0165;
++const RH_OWNER: u32 = 0x4000_0001;
++const RH_NULL: u32 = 0x4000_0007;
++const PW_SESSION_HANDLE: u32 = 0x4000_0009;
++const ALG_SHA256: u16 = 0x000B;
++const ALG_AES: u16 = 0x0006;
++const ALG_CFB: u16 = 0x0043;
++const ALG_NULL: u16 = 0x0010;
++const ALG_ECDSA: u16 = 0x0018;
++const ALG_ECC: u16 = 0x0023;
++const CURVE_NIST_P256: u16 = 0x0003;
++const ST_HASHCHECK: u16 = 0x8024;
++// FixedTPM|FixedParent|SensitiveDataOrigin|UserWithAuth|Restricted|Decrypt
++// (values per TSS.Net ObjectAttr — cross-verified against a real TPM dump)
++const DUO_PRIMARY_ATTRS: u32 = 0x0003_0072;
++
++/// Signs `data` with the TPM-resident key described by the Duo key blobs.
++/// Returns the minimal DER-encoded ECDSA signature.
++pub fn tpm_sign(priv_blob: &[u8], pub_blob: &[u8], data: &[u8]) -> Result<Vec<u8>> {
++    #[cfg(target_os = "windows")]
++    {
++        windows::sign(priv_blob, pub_blob, data)
++    }
++    #[cfg(not(target_os = "windows"))]
++    {
++        let _ = (priv_blob, pub_blob, data);
++        bail!("TPM signing is only implemented on Windows (TBS API)")
++    }
++}
++
++#[cfg(target_os = "windows")]
++mod windows {
++    use super::*;
++    use std::ffi::c_void;
++
++    // kernel32 import lib ships with the GNU toolchain; tbs.dll does not, so
++    // its three functions are resolved at runtime via GetProcAddress.
++    extern "system" {
++        fn GetModuleHandleA(name: *const u8) -> isize;
++        fn LoadLibraryA(name: *const u8) -> isize;
++        fn GetProcAddress(module: isize, name: *const u8) -> *mut c_void;
++    }
++
++    type TbsiContextCreate = unsafe extern "system" fn(*const u32, *mut u32) -> u32;
++    type TbsipSubmitCommand = unsafe extern "system" fn(
++        context: u32,
++        locality: u8,
++        priority: u32,
++        input: *const u8,
++        input_len: u32,
++        output: *mut u8,
++        output_len: *mut u32,
++    ) -> u32;
++    type TbsiContextClose = unsafe extern "system" fn(context: u32) -> u32;
++
++    fn resolve<T: Copy>(module: isize, name: &[u8]) -> Result<T> {
++        unsafe {
++            let p = GetProcAddress(module, name.as_ptr());
++            if p.is_null() {
++                bail!(
++                    "tbs.dll!{} not found",
++                    String::from_utf8_lossy(&name[..name.len() - 1])
++                );
++            }
++            Ok(std::mem::transmute_copy(&p))
++        }
++    }
++
++    struct Tbs {
++        context: u32,
++        submit: TbsipSubmitCommand,
++        close: TbsiContextClose,
++    }
++
++    impl Tbs {
++        /// Connects to the local TPM via tbs.dll (TBS_CONTEXT_PARAMS2,
++        /// version 2, flags `TBS_INCLUDE_TPM20`).
++        fn connect() -> Result<Self> {
++            unsafe {
++                let mut module = GetModuleHandleA(b"tbs.dll\0".as_ptr());
++                if module == 0 {
++                    module = LoadLibraryA(b"tbs.dll\0".as_ptr());
++                }
++                if module == 0 {
++                    bail!("tbs.dll could not be loaded");
++                }
++                let create: TbsiContextCreate = resolve(module, b"Tbsi_Context_Create\0")?;
++                let submit: TbsipSubmitCommand = resolve(module, b"Tbsip_Submit_Command\0")?;
++                let close: TbsiContextClose = resolve(module, b"Tbsip_Context_Close\0")?;
++
++                // TBS_CONTEXT_PARAMS2 { version = 2, flags = TBS_INCLUDE_TPM20 (0x4) }
++                let params: [u32; 2] = [2, 0x4];
++                let mut context: u32 = 0;
++                let rc = create(params.as_ptr(), &mut context);
++                if rc != 0 {
++                    bail!("Tbsi_Context_Create failed: {rc:#010x}");
++                }
++                Ok(Self { context, submit, close })
++            }
++        }
++
++        fn submit(&self, req: &[u8], out_cap: usize) -> Result<Vec<u8>> {
++            let mut out = vec![0u8; out_cap];
++            let mut out_len = out.len() as u32;
++            unsafe {
++                let rc = (self.submit)(
++                    self.context,
++                    0,   // locality: none
++                    200, // TBS_COMMAND_PRIORITY_NORMAL+
++                    req.as_ptr(),
++                    req.len() as u32,
++                    out.as_mut_ptr(),
++                    &mut out_len,
++                );
++                if rc != 0 {
++                    bail!("Tbsip_Submit_Command failed: {rc:#010x}");
++                }
++            }
++            out.truncate(out_len as usize);
++            if out.len() < 10 {
++                bail!("TPM response too short ({} bytes)", out.len());
++            }
++            let rc = u32::from_be_bytes([out[6], out[7], out[8], out[9]]);
++            if rc != 0 {
++                bail!("TPM command rejected: rc={rc:#010x}");
++            }
++            Ok(out)
++        }
++
++        fn flush(&self, handle: u32) {
++            let _ = self.submit(&command(CC_FLUSH_CONTEXT, &[handle], false, &[]), 4096);
++        }
++    }
++
++    impl Drop for Tbs {
++        fn drop(&mut self) {
++            unsafe { (self.close)(self.context) };
++        }
++    }
++
++    pub(super) fn sign(priv_blob: &[u8], pub_blob: &[u8], data: &[u8]) -> Result<Vec<u8>> {
++        if priv_blob.len() < 2 || pub_blob.len() < 88 {
++            bail!("invalid Duo key blobs (priv {} B, pub {} B)", priv_blob.len(), pub_blob.len());
++        }
++
++        let tbs = Tbs::connect().context("failed to open TBS context")?;
++
++        // 1. Rebuild Duo's storage primary from the owner seed (empty auth).
++        let resp = tbs.submit(&create_primary_cmd(), 8192)?;
++        let parent = u32::from_be_bytes([resp[10], resp[11], resp[12], resp[13]]);
++
++        // 2. Load the device signing key (parent has empty auth; blobs are
++        //    already in TPM2B wire form).
++        let mut load = Vec::new();
++        load.extend_from_slice(priv_blob); // TPM2B_PRIVATE as-is
++        load.extend((pub_blob.len() as u16).to_be_bytes()); // TPM2B_PUBLIC wrapping TPMT_PUBLIC
++        load.extend_from_slice(pub_blob);
++        let resp = tbs.submit(&command(CC_LOAD, &[parent], true, &load), 8192)?;
++        let key = u32::from_be_bytes([resp[10], resp[11], resp[12], resp[13]]);
++
++        // 3. Sign SHA256(SHA256(payload)) — Duo's TpmHash.FromData + tpm.Hash
++        //    semantics collapse to a double hash over the signed bytes.
++        let digest = super::double_sha256(data);
++
++        // Wire layout (from the TSS.Net dump): digest as 2B-size-prefixed
++        // blob (no alg prefix), NULL sig scheme, NULL hashcheck ticket.
++        let mut params = Vec::new();
++        params.extend((digest.len() as u16).to_be_bytes());
++        params.extend_from_slice(&digest);
++        params.extend(ALG_NULL.to_be_bytes()); // sig scheme NULL
++        params.extend(ST_HASHCHECK.to_be_bytes()); // NULL ticket tag
++        params.extend(RH_NULL.to_be_bytes()); // NULL ticket hierarchy
++        params.extend(0u16.to_be_bytes()); // NULL ticket digest (empty)
++        let resp = tbs.submit(&command(CC_SIGN, &[key], true, &params), 8192)?;
++
++        // 4. Parse TPMT_SIGNATURE from the response. Sign has no response
++        // handles; a ST_SESSIONS response carries a paramSize u32 first.
++        // Layout: scheme u16 + SignatureEcdsa { hashAlg u16, r 2B, s 2B }.
++        let p = if u16::from_be_bytes([resp[0], resp[1]]) == ST_SESSIONS {
++            &resp[14..]
++        } else {
++            &resp[10..]
++        };
++        let _scheme = u16::from_be_bytes([p[0], p[1]]);
++        if _scheme != ALG_ECDSA {
++            bail!("unexpected signature scheme {:#06x}", _scheme);
++        }
++        let _hash = u16::from_be_bytes([p[2], p[3]]);
++        let rlen = u16::from_be_bytes([p[4], p[5]]) as usize;
++        let r = &p[6..6 + rlen];
++        let i = 6 + rlen;
++        let slen = u16::from_be_bytes([p[i], p[i + 1]]) as usize;
++        let s = &p[i + 2..i + 2 + slen];
++
++        tbs.flush(key);
++        tbs.flush(parent);
++
++        Ok(der_ecdsa(r, s))
++    }
++
++    /// Builds a TPM2 command: header + handles [+ authorizationSize + PW
++    /// sessions] + params. TSS.Net attaches one empty password session per
++    /// authorization handle.
++    fn command(cc: u32, handles: &[u32], with_session: bool, params: &[u8]) -> Vec<u8> {
++        let tag = if with_session { ST_SESSIONS } else { ST_NO_SESSIONS };
++        let sessions = if with_session {
++            // PW session: handle + null nonce + attr CONTINUE + null hmac.
++            let mut s = Vec::with_capacity(9);
++            s.extend(PW_SESSION_HANDLE.to_be_bytes());
++            s.extend(0u16.to_be_bytes()); // nonceSize = 0
++            s.push(0x01); // attr: continueSession
++            s.extend(0u16.to_be_bytes()); // hmacSize = 0
++            s
++        } else {
++            Vec::new()
++        };
++        let total = 10 + handles.len() * 4
++            + if with_session { 4 } else { 0 }
++            + sessions.len()
++            + params.len();
++        let mut out = Vec::with_capacity(total);
++        out.extend(tag.to_be_bytes());
++        out.extend((total as u32).to_be_bytes());
++        out.extend(cc.to_be_bytes());
++        for h in handles {
++            out.extend(h.to_be_bytes());
++        }
++        if with_session {
++            out.extend((sessions.len() as u32).to_be_bytes());
++            out.extend(sessions);
++        }
++        out.extend_from_slice(params);
++        out
++    }
++
++    /// `TPM2_CreatePrimary(RH_OWNER)` with Duo's exact storage-primary template.
++    /// Layout mirrors the byte dump of TSS.Net talking to the real TPM:
++    /// sensitive is a size-prefixed TPM2B, TPMT_PUBLIC is type-first.
++    pub(super) fn create_primary_cmd() -> Vec<u8> {
++        // TPM2B_SENSITIVE_CREATE { outer size = 4, empty auth, empty data }
++        let mut params = Vec::new();
++        params.extend(4u16.to_be_bytes());
++        params.extend(0u16.to_be_bytes()); // auth size 0
++        params.extend(0u16.to_be_bytes()); // sensitive data size 0
++
++        // TPMT_PUBLIC (type-first): type=ECC, nameAlg=SHA256, attrs,
++        // empty authPolicy, TPMS_ECC_PARMS {sym=AES128-CFB, scheme=NULL,
++        // curve=P256, kdf=NULL, unique={0,0}}
++        let mut public = Vec::new();
++        public.extend(ALG_ECC.to_be_bytes()); // type
++        public.extend(ALG_SHA256.to_be_bytes()); // nameAlg
++        public.extend(DUO_PRIMARY_ATTRS.to_be_bytes());
++        public.extend(0u16.to_be_bytes()); // authPolicy size 0
++        public.extend(ALG_AES.to_be_bytes());
++        public.extend(128u16.to_be_bytes());
++        public.extend(ALG_CFB.to_be_bytes());
++        public.extend(ALG_NULL.to_be_bytes()); // signing scheme NULL
++        public.extend(CURVE_NIST_P256.to_be_bytes());
++        public.extend(ALG_NULL.to_be_bytes()); // kdf NULL
++        public.extend(0u16.to_be_bytes()); // unique.x size 0
++        public.extend(0u16.to_be_bytes()); // unique.y size 0
++        params.extend((public.len() as u16).to_be_bytes());
++        params.extend_from_slice(&public);
++
++        // TPML_PCR_SELECTION: TSS.Net's wire form for an empty selection is
++        // 6 zero bytes (count u32 + 2 pad) — replicated verbatim.
++        params.extend([0u8; 6]);
++
++        command(CC_CREATE_PRIMARY, &[RH_OWNER], true, &params)
++    }
++
++    /// Minimal ASN.1 DER `SEQUENCE(INTEGER r, INTEGER s)` (with sign padding).
++    pub(super) fn der_ecdsa(r: &[u8], s: &[u8]) -> Vec<u8> {
++        let r = der_integer(r);
++        let s = der_integer(s);
++        let mut inner = Vec::with_capacity(r.len() + s.len() + 4);
++        inner.push(0x02);
++        inner.push(r.len() as u8);
++        inner.extend_from_slice(&r);
++        inner.push(0x02);
++        inner.push(s.len() as u8);
++        inner.extend_from_slice(&s);
++        let mut out = Vec::with_capacity(inner.len() + 2);
++        out.push(0x30);
++        out.push(inner.len() as u8);
++        out.extend_from_slice(&inner);
++        out
++    }
++
++    pub(super) fn der_integer(v: &[u8]) -> Vec<u8> {
++        let mut i = 0;
++        while i < v.len() - 1 && v[i] == 0 {
++            i += 1;
++        }
++        let mut out = v[i..].to_vec();
++        if !out.is_empty() && out[0] & 0x80 != 0 {
++            out.insert(0, 0x00);
++        }
++        out
++    }
++}
++
++#[allow(dead_code)]
++fn double_sha256(data: &[u8]) -> [u8; 32] {
++    use sha2::{Digest, Sha256};
++    let h1 = Sha256::digest(data);
++    Sha256::digest(h1).into()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn test_der_integer() {
++        // 32-byte value with high bit set gets a 0x00 pad.
++        let v = [0xffu8; 32];
++        let out = crate::crypto::tpm_sign::windows::der_integer(&v);
++        assert_eq!(out.len(), 33);
++        assert_eq!(out[0], 0x00);
++        // Leading zeros are stripped.
++        let mut v2 = vec![0u8; 5];
++        v2.extend_from_slice(&[0x01, 0x02, 0x03]);
++        let out2 = crate::crypto::tpm_sign::windows::der_integer(&v2);
++        assert_eq!(out2, vec![0x01, 0x02, 0x03]);
++    }
++    #[test]
++    fn test_double_sha256() {
++        // SHA256(SHA256(b"abc")) precomputed value.
++        let expect = [
++            0x4f, 0x8b, 0x42, 0xc2, 0x2d, 0xd3, 0x72, 0x9b, 0x51, 0x9b, 0xa6, 0xf6, 0x8d, 0x2d,
++            0xa7, 0xcc, 0x5b, 0x2d, 0x60, 0x6d, 0x05, 0xda, 0xed, 0x5a, 0xd5, 0x12, 0x8c, 0xc0,
++            0x3e, 0x6c, 0x63, 0x58,
++        ];
++        assert_eq!(double_sha256(b"abc"), expect);
++    }
++
++    #[test]
++    fn test_create_primary_layout() {
++        let cmd = crate::crypto::tpm_sign::windows::create_primary_cmd();
++        assert_eq!(cmd[0..2], 0x8002u16.to_be_bytes());
++        assert_eq!(u32::from_be_bytes([cmd[2], cmd[3], cmd[4], cmd[5]]) as usize, cmd.len());
++        assert_eq!(&cmd[6..10], &0x0000_0131u32.to_be_bytes());
++        assert_eq!(&cmd[10..14], &0x4000_0001u32.to_be_bytes());
++        let auth = u32::from_be_bytes([cmd[14], cmd[15], cmd[16], cmd[17]]);
++        assert_eq!(auth, 9); // one PW session
++        // params start after auth area; sensitive outer size must be 4
++        let params = &cmd[18 + 9..];
++        assert_eq!(u16::from_be_bytes([params[0], params[1]]), 4);
++        // public blob size 26 (TPMT_PUBLIC content)
++        assert_eq!(u16::from_be_bytes([params[6], params[7]]), 26);
++        // public starts with ECC type
++        assert_eq!(&params[8..10], &0x0023u16.to_be_bytes());
++    }
++}

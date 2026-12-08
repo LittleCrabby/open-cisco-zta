@@ -1,5 +1,13 @@
 pub mod acme;
 pub mod dpop;
+#[cfg(target_os = "windows")]
+pub mod schannel_identity;
+#[cfg(target_os = "windows")]
+pub mod rustls_cng;
+#[cfg(target_os = "windows")]
+pub mod tpm_sign;
+#[cfg(target_os = "windows")]
+pub mod cng_sign;
 
 use anyhow::{Context, Result};
 #[cfg(target_os = "linux")]
@@ -56,6 +64,13 @@ extern "C" {
 
 #[cfg(target_os = "linux")]
 const OSSL_STORE_INFO_PKEY: c_int = 4;
+
+/// Type-erased async IO stream used to unify the OpenSSL, rustls and Schannel
+/// TLS backends. `tokio_openssl::SslStream`, `tokio_rustls::client::TlsStream`
+/// and `tokio_schannel::TlsStream` all implement
+/// `AsyncRead + AsyncWrite + Send + Unpin`.
+pub trait AsyncIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> AsyncIo for T {}
 
 pub struct TlsConfig {
     pub cert_path: Option<std::path::PathBuf>,
@@ -481,7 +496,9 @@ pub fn create_ssl_connector(config: &TlsConfig) -> Result<SslConnector> {
     }
 
     // Load Client Key
-    #[allow(unused_mut, unused_assignments)]
+    // `key_loaded` is only read by the Linux TPM/PKCS#11 fallback below; keep it
+    // cfg-gated so Windows builds have no dead variable.
+    #[cfg(target_os = "linux")]
     let mut key_loaded = false;
     if let Some(ref key_path) = config.key_path {
         if key_path.exists() {
@@ -489,7 +506,10 @@ pub fn create_ssl_connector(config: &TlsConfig) -> Result<SslConnector> {
                 .set_private_key_file(key_path, SslFiletype::PEM)
                 .with_context(|| format!("Failed to load client private key from {:?}", key_path))?;
             tracing::info!("Loaded client private key from {:?}", key_path);
-            key_loaded = true;
+            #[cfg(target_os = "linux")]
+            {
+                key_loaded = true;
+            }
         }
     }
 

@@ -41,6 +41,10 @@ pub struct AcmeChallenge {
     pub status: String,
     pub token: Option<String>,
     pub url: String,
+    /// ZtnaUriList identifier value (set by fetch_challenge; not part of the
+    /// challenge object itself).
+    #[serde(default, skip_serializing)]
+    pub identifier_value: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -50,6 +54,22 @@ pub struct AcmeAuthorization {
     pub challenges: Vec<AcmeChallenge>,
 }
 
+/// Optional external signer for the ACME account key (experiment line 1).
+/// The official csc_zta_agent sources its ACME account key from a persisted
+/// hardware-backed machine key store (`GetAccountPubKey` callback +
+/// `AcmeEnroller::SignDataWithAccountKey`), not from an ephemeral random key.
+/// When set, JWS requests are signed by the CNG key rather than `account_key`.
+#[cfg(target_os = "windows")]
+#[derive(Clone)]
+pub struct CngAccountKey {
+    pub container: String,
+    pub provider: String,
+    /// x/y coordinates of the account public key (32 bytes each), used to
+    /// build the `jwk` in the JWS protected header.
+    pub x: Vec<u8>,
+    pub y: Vec<u8>,
+}
+
 pub struct AcmeClient {
     client: reqwest::Client,
     directory_url: String,
@@ -57,6 +77,8 @@ pub struct AcmeClient {
     account_url: Option<String>,
     nonce: Option<String>,
     enrollment_id: String,
+    #[cfg(target_os = "windows")]
+    cng_account_key: Option<CngAccountKey>,
 }
 
 impl AcmeClient {
@@ -73,7 +95,41 @@ impl AcmeClient {
             account_url: None,
             nonce: None,
             enrollment_id: enrollment_id.to_string(),
+            #[cfg(target_os = "windows")]
+            cng_account_key: None,
         }
+    }
+
+    /// Replace the ephemeral ACME account key (Cisco binds orders to the
+    /// device enrollment key, so tests can supply dpop_key.pem here).
+    pub fn set_account_key_pem(&mut self, pem: &str) -> Result<()> {
+        use p256::pkcs8::DecodePrivateKey;
+        self.account_key = SigningKey::from_pkcs8_pem(pem)?;
+        #[cfg(target_os = "windows")]
+        {
+            self.cng_account_key = None;
+        }
+        Ok(())
+    }
+
+    /// Line-1 experiment: sign ACME JWS with a persisted CNG/TPM key instead
+    /// of an ephemeral random key, mirroring the official agent's
+    /// `AcmeEnroller::SignDataWithAccountKey` + `GetAccountPubKey` callback.
+    #[cfg(target_os = "windows")]
+    pub fn set_account_key_cng(
+        &mut self,
+        container: &str,
+        provider: &str,
+    ) -> Result<()> {
+        use crate::crypto::cng_sign::export_pubkey_coords_prov;
+        let (x, y) = export_pubkey_coords_prov(container, provider)?;
+        self.cng_account_key = Some(CngAccountKey {
+            container: container.to_string(),
+            provider: provider.to_string(),
+            x,
+            y,
+        });
+        Ok(())
     }
 
     pub async fn fetch_directory(&mut self) -> Result<AcmeDirectory> {
@@ -120,6 +176,15 @@ impl AcmeClient {
     }
 
     pub fn jwk(&self) -> serde_json::Value {
+        #[cfg(target_os = "windows")]
+        if let Some(ref cng) = self.cng_account_key {
+            return serde_json::json!({
+                "kty": "EC",
+                "crv": "P-256",
+                "x": URL_SAFE_NO_PAD.encode(&cng.x),
+                "y": URL_SAFE_NO_PAD.encode(&cng.y)
+            });
+        }
         let verifying_key = self.account_key.verifying_key();
         let point = verifying_key.to_encoded_point(false);
         serde_json::json!({
@@ -160,8 +225,25 @@ impl AcmeClient {
         };
 
         let signing_input = format!("{}.{}", prot_b64, pay_b64);
-        let sig: Signature = self.account_key.sign(signing_input.as_bytes());
-        let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+        #[cfg(target_os = "windows")]
+        let sig_bytes: Vec<u8> = if let Some(ref cng) = self.cng_account_key {
+            // CNG NCryptSignHash signs a pre-computed digest and returns
+            // ECDSA r||s (64 bytes for P-256), which is exactly the JOSE ES256
+            // signature format.
+            use sha2::{Digest, Sha256};
+            use crate::crypto::cng_sign::sign_ecdsa_digest_raw_prov;
+            let digest = Sha256::digest(signing_input.as_bytes());
+            sign_ecdsa_digest_raw_prov(&cng.container, &digest, &cng.provider)?
+        } else {
+            let sig: Signature = self.account_key.sign(signing_input.as_bytes());
+            sig.to_bytes().to_vec()
+        };
+        #[cfg(not(target_os = "windows"))]
+        let sig_bytes: Vec<u8> = {
+            let sig: Signature = self.account_key.sign(signing_input.as_bytes());
+            sig.to_bytes().to_vec()
+        };
+        let sig_b64 = URL_SAFE_NO_PAD.encode(&sig_bytes);
 
         Ok(serde_json::json!({
             "protected": prot_b64,
@@ -220,13 +302,24 @@ impl AcmeClient {
         new_account_url: &str,
         new_nonce_url: &str,
     ) -> Result<String> {
-        let payload = serde_json::to_vec(&serde_json::json!({
-            "termsOfServiceAgreed": true
-        }))?;
+        // Experiment hook: RFC 8555 "onlyReturnExisting" lets us probe whether
+        // the current JWS key already has an account with the CA (i.e. whether
+        // the official enrollment reused this key). No account is created.
+        let payload = if std::env::var("OCZ_ACME_ACCOUNT_ONLY_EXISTING").is_ok() {
+            serde_json::to_vec(&serde_json::json!({ "onlyReturnExisting": true }))?
+        } else {
+            serde_json::to_vec(&serde_json::json!({
+                "termsOfServiceAgreed": true
+            }))?
+        };
 
         let (status, headers, text) = self
             .send_jws(new_account_url, new_nonce_url, &payload, &[])
             .await?;
+
+        if std::env::var("OCZ_ACME_ACCOUNT_ONLY_EXISTING").is_ok() {
+            println!("  [ACME account probe] onlyReturnExisting -> HTTP {status} body={text}");
+        }
 
         if !status.is_success() && status != reqwest::StatusCode::OK && status != reqwest::StatusCode::CREATED {
             bail!("Failed to create ACME account ({status}): {text}");
@@ -270,6 +363,7 @@ impl AcmeClient {
         if !status.is_success() {
             bail!("Failed to submit ACME order ({status}): {text}");
         }
+        println!("  [order response] {}", text.chars().take(1200).collect::<String>());
 
         let order_url = headers
             .get("location")
@@ -296,16 +390,26 @@ impl AcmeClient {
             bail!("Failed to fetch ACME authorization ({status}): {text}");
         }
 
+        let raw: serde_json::Value = serde_json::from_str(&text)
+            .with_context(|| format!("Failed to parse authorization response: {text}"))?;
+        println!("  [authz FULL] {}", text.chars().take(2000).collect::<String>());
+
         let authz: AcmeAuthorization = serde_json::from_str(&text)
             .with_context(|| format!("Failed to parse authorization response: {text}"))?;
 
-        let chall = authz
-            .challenges
-            .into_iter()
-            .find(|c| c.r#type == "ztna-jwt")
-            .context("No 'ztna-jwt' challenge found in ACME authorization")?;
+        let ident_value = raw["identifier"]["value"].as_str().map(|s| s.to_string());
+        let mut challs: Vec<AcmeChallenge> = authz.challenges;
+        for c in challs.iter_mut() {
+            c.identifier_value = ident_value.clone();
+        }
+        // Official client answers the ztna-jwt challenge first; keep the
+        // ztna-renew challenge for the renewal flow.
+        challs.sort_by_key(|c| if c.r#type == "ztna-jwt" { 0 } else { 1 });
+        if challs.is_empty() {
+            anyhow::bail!("no challenges found in ACME authorization");
+        }
 
-        Ok(chall)
+        Ok(challs.remove(0))
     }
 
     pub async fn respond_challenge(
@@ -314,8 +418,19 @@ impl AcmeClient {
         new_nonce_url: &str,
         auth_jwt: &str,
         dpop: &DpopSigner,
+        challenge_token: Option<&str>,
+        identifier_value: Option<&str>,
     ) -> Result<()> {
-        let dpop_proof = dpop.generate_proof("POST", chall_url, Some(auth_jwt))?;
+        // Official client (csc_zta_agent AcmeEnroller::HandleChallenge) builds
+        // the DPoP proof with claims: ath, htu plus the standard jti/htm/iat/
+        // jwk. RE-confirmed: body_hash is only emitted in renewal mode
+        // (ebp-0x30 is zeroed at 0x7ab6ed in the ztna-jwt branch and never
+        // set), so the enrollment challenge answer must NOT carry body_hash.
+        let _ = (challenge_token, identifier_value);
+        // EXPERIMENT B: keep htu exactly as the server returned it (with :443).
+        let normalized = chall_url.to_string();
+        let dpop_proof =
+            dpop.generate_proof_with_body("POST", &normalized, Some(auth_jwt), None)?;
         let extra_headers = vec![
             ("Authorization", format!("DPoP {}", auth_jwt)),
             ("Dpop", dpop_proof),
@@ -327,10 +442,77 @@ impl AcmeClient {
             .await?;
 
         if !status.is_success() {
+            if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(text.trim()) {
+                if let Ok(s) = String::from_utf8(raw) {
+                    println!("  [ACME problem] {}", s);
+                }
+            }
             bail!("Failed to respond to ACME challenge ({status}): {text}");
         }
 
         Ok(())
+    }
+
+    /// Renewal (ztna-renew) challenge answer. Official flow
+    /// (AcmeEnroller::HandleChallenge renewal branch + generateRenewalJwt):
+    /// - Authorization: DPoP <renewal JWT>, where the JWT is signed with the
+    ///   client certificate key; header {typ: JWT, alg: ES256, kid:
+    ///   "2019-01-01", x5c: [leaf, ...]}, payload {"token": <challenge token>}.
+    /// - DPoP claims: ath = sha256(renewal JWT), htu (verbatim URL incl. :443),
+    ///   body_hash = renewal JWT literal (NOT a hash; value of [ebp-0x40] is
+    ///   the generateRenewalJwt output).
+    pub async fn respond_challenge_renewal(
+        &mut self,
+        chall_url: &str,
+        new_nonce_url: &str,
+        renewal_jwt: &str,
+        dpop: &DpopSigner,
+    ) -> Result<()> {
+        let dpop_proof = dpop.generate_proof_with_claims(
+            "POST",
+            chall_url,
+            Some(renewal_jwt),
+            &[("body_hash", renewal_jwt.to_string())],
+        )?;
+        let extra_headers = vec![
+            ("Authorization", format!("DPoP {}", renewal_jwt)),
+            ("Dpop", dpop_proof),
+        ];
+
+        let (status, _headers, text) = self
+            .send_jws(chall_url, new_nonce_url, b"{}", &extra_headers)
+            .await?;
+
+        if !status.is_success() {
+            bail!("Failed to respond to ACME renewal challenge ({status}): {text}");
+        }
+
+        Ok(())
+    }
+
+    /// Fetch a specific challenge type from an authorization (e.g. "ztna-renew").
+    pub async fn fetch_challenge_typed(
+        &mut self,
+        authz_url: &str,
+        new_nonce_url: &str,
+        challenge_type: &str,
+    ) -> Result<AcmeChallenge> {
+        let mut chall = self.fetch_challenge(authz_url, new_nonce_url).await?;
+        // fetch_challenge picks ztna-jwt; walk the full list via a fresh parse.
+        // Re-fetch is avoided by re-querying: simplest is to re-issue the POST.
+        let (status, _headers, text) = self.send_jws(authz_url, new_nonce_url, b"", &[]).await?;
+        if !status.is_success() {
+            bail!("Failed to fetch ACME authorization ({status}): {text}");
+        }
+        let authz: AcmeAuthorization = serde_json::from_str(&text)
+            .with_context(|| format!("Failed to parse authorization response: {text}"))?;
+        let _ = &mut chall;
+        for c in authz.challenges {
+            if c.r#type == challenge_type {
+                return Ok(c);
+            }
+        }
+        bail!("challenge type {challenge_type} not found in authorization")
     }
 
     pub async fn finalize_order(
@@ -389,6 +571,55 @@ impl AcmeClient {
         }
 
         bail!("Timed out waiting for ACME order status to become 'valid'");
+    }
+
+    /// Poll a challenge resource until its status becomes "valid".
+    ///
+    /// Official alignment (RespondToChallengeHandler 0x90bd8a, status parsing
+    /// from 0x90c985): after answering a challenge the official client polls
+    /// the challenge status (valid/pending) and only proceeds to
+    /// FinalizeOrderHandler once it observes "valid". We previously finalized
+    /// immediately, which is a structural difference from the official flow.
+    ///
+    /// Accepts both standard ACME `status` and Cisco's `challengeStatus` key.
+    pub async fn poll_challenge_valid(
+        &mut self,
+        challenge_url: &str,
+        new_nonce_url: &str,
+        max_attempts: usize,
+    ) -> Result<()> {
+        for attempt in 1..=max_attempts {
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+
+            let (status, _headers, text) = self
+                .send_jws(challenge_url, new_nonce_url, b"", &[])
+                .await?;
+
+            if !status.is_success() {
+                bail!("Failed polling ACME challenge ({status}): {text}");
+            }
+
+            let v: serde_json::Value = serde_json::from_str(&text)
+                .with_context(|| format!("Failed to parse polled challenge: {text}"))?;
+            let st = v["status"]
+                .as_str()
+                .or_else(|| v["challengeStatus"].as_str())
+                .unwrap_or("(none)");
+            tracing::info!(
+                "ACME challenge poll attempt {attempt}/{max_attempts}: status={st}"
+            );
+            println!("    challenge poll {attempt}/{max_attempts}: status={st}");
+
+            match st {
+                "valid" => return Ok(()),
+                "invalid" | "failed" | "rejected" => {
+                    bail!("ACME challenge marked {st} by server: {text}")
+                }
+                _ => {} // pending / processing / (none): keep polling
+            }
+        }
+
+        bail!("Timed out waiting for ACME challenge status 'valid' ({max_attempts} attempts)");
     }
 
     pub async fn download_certificate(
@@ -451,6 +682,54 @@ impl AcmeClient {
         let der = csr.der().to_vec();
 
         Ok((private_key_pem, der))
+    }
+
+    /// Line-2 experiment: build the CSR from an existing key (PEM) instead of
+    /// a fresh random key. Tests whether the ACME server requires the CSR
+    /// public key to match the device's registered/persisted key.
+    pub fn generate_csr_from_key_pem(
+        san_uris: &[String],
+        device_id: &str,
+        key_pem: &str,
+    ) -> Result<Vec<u8>> {
+        use rcgen::{CertificateParams, DnType, DnValue, KeyPair, SanType};
+        let key_pair = KeyPair::from_pem(key_pem)
+            .map_err(|e| anyhow::anyhow!("failed to parse CSR key PEM: {e}"))?;
+
+        let mut params = CertificateParams::default();
+        params.distinguished_name.push(
+            DnType::CommonName,
+            DnValue::Utf8String(format!("urn:cisco:sse:ztna:deviceid:{}", device_id)),
+        );
+        for uri in san_uris {
+            let ia5 = rcgen::Ia5String::try_from(uri.as_str())
+                .map_err(|e| anyhow::anyhow!("Invalid IA5String URI {}: {:?}", uri, e))?;
+            params.subject_alt_names.push(SanType::URI(ia5));
+        }
+        let csr = params.serialize_request(&key_pair)?;
+        Ok(csr.der().to_vec())
+    }
+
+    /// Return all challenge types offered in an authorization, for the
+    /// line-3 experiment (detect server-issued `ztna-c-renew`).
+    pub async fn list_challenge_types(
+        &mut self,
+        authz_url: &str,
+        new_nonce_url: &str,
+    ) -> Result<Vec<(String, String, Option<String>)>> {
+        let (status, _headers, text) = self
+            .send_jws(authz_url, new_nonce_url, b"", &[])
+            .await?;
+        if !status.is_success() {
+            bail!("Failed to fetch authorization for challenge listing ({status}): {text}");
+        }
+        let authz: AcmeAuthorization = serde_json::from_str(&text)
+            .with_context(|| format!("Failed to parse authorization: {text}"))?;
+        Ok(authz
+            .challenges
+            .into_iter()
+            .map(|c| (c.r#type, c.url, c.token))
+            .collect())
     }
 }
 
