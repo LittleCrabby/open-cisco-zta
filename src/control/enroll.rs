@@ -38,6 +38,31 @@ pub struct SsoClaims {
     pub identifiers: HashMap<String, String>,
 }
 
+/// Build a redacted DHA response dump for opt-in protocol debugging.
+/// Header names come from the shared sensitive list; JWT/Bearer values inside
+/// the body and non-sensitive headers are masked as well.
+fn format_dha_dump(
+    status: http::StatusCode,
+    headers: &[(String, String)],
+    body: &str,
+) -> String {
+    let mut dump = format!("status: {}\r\n", status);
+    for (name, value) in headers {
+        if crate::dataplane::mux::is_sensitive_header(name) {
+            dump.push_str(&format!("{}: <redacted>\r\n", name));
+        } else {
+            dump.push_str(&format!(
+                "{}: {}\r\n",
+                name,
+                crate::dataplane::mux::redact_secrets(value)
+            ));
+        }
+    }
+    dump.push_str("\r\n");
+    dump.push_str(&crate::dataplane::mux::redact_secrets(body));
+    dump
+}
+
 pub struct EnrollmentService {
     bootstrap_url: String,
 }
@@ -62,11 +87,14 @@ impl EnrollmentService {
         });
         let body_bytes = serde_json::to_vec(&payload)?;
 
-        let proof = dpop.generate_proof_with_body(
+        // enrollInit's verifier expects JOSE (raw P1363) ECDSA signatures,
+        // while devices.api.umbrella.com expects DER; keep this one explicit.
+        let proof = dpop.generate_proof_with_body_enc(
             "POST",
             &self.bootstrap_url,
             None,
             Some(&body_bytes),
+            "raw",
         )?;
 
         let client = reqwest::Client::new();
@@ -129,9 +157,11 @@ impl EnrollmentService {
         let mut identifiers = HashMap::new();
         if let Some(map) = value.get("identifiers").and_then(|v| v.as_object()) {
             for (k, v) in map {
-                if let Some(val_str) = v.as_str() {
-                    identifiers.insert(k.clone(), val_str.to_string());
-                }
+                let val_str = match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                identifiers.insert(k.clone(), val_str);
             }
         }
 
@@ -145,6 +175,7 @@ impl EnrollmentService {
         let origin_id = identifiers
             .get("urn:cisco:sse:ztna:originid")
             .cloned()
+            .or_else(|| identifiers.get("originId").cloned())
             .or_else(|| value.get("origin_id").and_then(|v| v.as_str()).map(String::from));
 
         let ztna_device_id = identifiers
@@ -185,10 +216,20 @@ impl EnrollmentService {
         dpop: &DpopSigner,
         client_generated_id: &str,
     ) -> Result<(String, String)> {
+        // Schema reverse-engineered from csc_zta_agent
+        // SSEZtnaEnroller::actionSendDeviceRegRequest (0x53a050): exactly four
+        // keys — client_generated_id (uuid cached in a global), module_type_id
+        // (immediate 0x39 = 57), module_independent_device_id, timestamp
+        // (epoch seconds, GetSystemTimeAsFileTime / 1e7). No other fields.
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let body_json = serde_json::json!({
             "client_generated_id": client_generated_id,
             "module_type_id": 57,
             "module_independent_device_id": client_generated_id,
+            "timestamp": timestamp,
         });
 
         let body_bytes = serde_json::to_vec(&body_json)?;
@@ -223,6 +264,18 @@ impl EnrollmentService {
         if !status.is_success() {
             tracing::error!("Device registration failed with status {}: {}", status, text);
             bail!("Device registration rejected with HTTP {}: {}", status, text);
+        }
+
+        // NOTE: a 201 Created with an EMPTY body is a legal success path in the
+        // official agent (parseDeviceRegResponse 0x53be00 logs
+        // "received 201 Created with empty body in device registration
+        // response" and continues without a DR_JWT). Treat it as OK.
+        if text.trim().is_empty() {
+            tracing::info!(
+                "Device registration: {} with empty body (legal success, no DR_JWT)",
+                status
+            );
+            return Ok((sso_jwt.to_string(), client_generated_id.to_string()));
         }
 
         let body: serde_json::Value = serde_json::from_str(&text)
@@ -262,9 +315,31 @@ impl EnrollmentService {
         dr_jwt: &str,
         dpop: &DpopSigner,
         os_profile: crate::plugins::OsProfile,
-    ) -> Result<(String, SsoClaims)> {
-        let ephemeral = DpopSigner::new_random();
-        let dha_enroll_pubkey = ephemeral.public_key_pem()?;
+    ) -> Result<(String, SsoClaims, DpopSigner)> {
+        self.register_dha_with_pubkey(dha_reg_url, sso_jwt, dr_jwt, dpop, os_profile, None)
+            .await
+    }
+
+    /// Same as `register_dha`, but allows overriding the `dha_enroll_pubkey`
+    /// body field (the key the server binds to the registration payload for
+    /// later signature verification of the SSE report).
+    pub async fn register_dha_with_pubkey(
+        &self,
+        dha_reg_url: &str,
+        sso_jwt: &str,
+        dr_jwt: &str,
+        dpop: &DpopSigner,
+        os_profile: crate::plugins::OsProfile,
+        dha_enroll_pubkey_override: Option<&str>,
+    ) -> Result<(String, SsoClaims, DpopSigner)> {
+        // The key pair whose public key is registered here is bound to the
+        // returned DHA_ENROLL_DONE_JWT. Callers must reuse it to sign the
+        // subsequent ACME ztna-jwt challenge proof.
+        let dha_dpop = DpopSigner::new_random();
+        let dha_enroll_pubkey = match dha_enroll_pubkey_override {
+            Some(pem) => pem.to_string(),
+            None => dha_dpop.public_key_pem()?,
+        };
         let acidex = crate::plugins::acidex::AcidexPayload::with_profile(os_profile).acidex;
 
         let body_json = serde_json::json!({
@@ -298,17 +373,52 @@ impl EnrollmentService {
             .await?;
 
         let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
         let jwt_type = resp
             .headers()
             .get("SSE-Enroll-JWT-Type")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
+        // Raw response dump for protocol analysis, opt-in via OCZ_DUMP_DHA=1.
+        // Disabled by default. Writes under <ConfigDir>/debug (the installer
+        // restricts ConfigDir to SYSTEM + Administrators) and redacts JWT and
+        // Bearer values before touching disk.
+        let dump_enabled = std::env::var("OCZ_DUMP_DHA").ok().as_deref() == Some("1");
+        let dump_headers: Vec<(String, String)> = if dump_enabled {
+            resp.headers()
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let text = resp.text().await?;
+        if dump_enabled {
+            let debug_dir = crate::config::ConfigManager::default_dir().join("debug");
+            if fs::create_dir_all(&debug_dir).is_ok() {
+                let dump = format_dha_dump(status, &dump_headers, &text);
+                let _ = fs::write(debug_dir.join("dha_reg_response_dump.txt"), dump.as_bytes());
+            }
+        }
 
         if !status.is_success() {
-            tracing::error!("DHA registration failed with status {}: {}", status, text);
-            bail!("DHA registration rejected with HTTP {}: {}", status, text);
+            tracing::error!(
+                "DHA registration failed with status {} (content-type {}, {} bytes)",
+                status,
+                if content_type.is_empty() {
+                    "<none>"
+                } else {
+                    content_type.as_str()
+                },
+                text.len()
+            );
+            bail!("DHA registration rejected with HTTP {}", status);
         }
 
         tracing::info!("DHA registration succeeded (SSE-Enroll-JWT-Type: {})", jwt_type);
@@ -334,13 +444,393 @@ impl EnrollmentService {
         let dha_claims = Self::parse_sso_jwt(&dha_jwt)
             .context("Failed to parse DHA_ENROLL_DONE_JWT claims")?;
 
-        Ok((dha_jwt, dha_claims))
+        Ok((dha_jwt, dha_claims, dha_dpop))
+    }
+
+    /// Exchanges the DHA init JWT for DHA_ENROLL_DONE_JWT via `dhaEnrollDone`.
+    /// The init JWT (scope `enroll.done:write`) is the DPoP bearer; the proof
+    /// carries `elb_ath`/`dr_ath`/`dha_enroll_ath` claims. The returned
+    /// done JWT carries scope `cert.enroll:write` plus the authoritative
+    /// ACME identifiers map.
+    pub async fn complete_dha_done(
+        &self,
+        done_url: &str,
+        sso_jwt: &str,
+        dr_jwt: &str,
+        init_jwt: &str,
+        dpop: &DpopSigner,
+        enrollment_id: &str,
+    ) -> Result<String> {
+        let proof = dpop.generate_dha_done_proof(
+            "POST",
+            done_url,
+            sso_jwt,
+            dr_jwt,
+            init_jwt,
+            false,
+            true,
+            None,
+        )?;
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()?;
+
+        let resp = client
+            .post(done_url)
+            .header(AUTHORIZATION, format!("DPOP {}", init_jwt))
+            .header("Dpop", proof)
+            .header("x-zta-enrollment-id", enrollment_id)
+            .send()
+            .await
+            .context("dhaEnrollDone request failed")?;
+
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            bail!("dhaEnrollDone rejected with HTTP {}: {}", status, text);
+        }
+
+        Ok(text.trim().trim_matches('"').to_string())
+    }
+
+    /// Performs the Duo-side device registration normally executed by Duo
+    /// Desktop's `SseRegisterHandler` after `DHA.SSE.Register`:
+    /// 1. generate a fresh device key pair (P-256),
+    /// 2. wrap `{device_public_key, enroll_json_web_token}` in the Duo
+    ///    secure-payload envelope,
+    /// 3. sign with the TPM computer key (`device_signature`) and the new
+    ///    device key (`registration_signature`) over SHA256(SHA256(payload)),
+    /// 4. POST to `/v1/dha/{org}/registration/complete`.
+    ///
+    /// Without this step `dhaEnrollDone` fails with `500 "404 response from
+    /// DUO"` because the txid has no device registered on the Duo side.
+    pub async fn register_duo_device(
+        &self,
+        org_id: &str,
+        init_jwt: &str,
+        dha_base_url: &str,
+        base_dir: &Path,
+        reg_sig_mode: &str,
+        reg_sig_key: &str,
+    ) -> Result<String> {
+        use base64::engine::general_purpose::STANDARD;
+        use p256::ecdsa::signature::Signer as _;
+        use sha2::{Digest, Sha256};
+
+        // 1. Key material — semantics verified instruction-by-instruction from
+        //    Duo's IL:
+        //    * `registration_signature` = RegistrationService.SignWithKspKeypair(
+        //      enrollKeypair, payload) = ECDSA over SHA256(SHA256(payload)),
+        //      ASN.1 DER. The enroll keypair is the one whose RFC7638 thumbprint
+        //      equals the `enroll_pub_key_hash` claim (here `dpop_key.pem`).
+        //    * `device_signature` = RegistrationService.SignAsSSEComputer(...),
+        //      i.e. the TPM "SSE computer" key over the same digest.
+        //    * `device_public_key` = that TPM key exported as a PEM *string*
+        //      (SseRegistrationData.DevicePublicKey is declared as `string`).
+        let mut candidates: Vec<(String, DpopSigner)> = Vec::new();
+        for name in ["dpop_key.pem", "dha_dpop_key.pem"] {
+            if let Ok(pem) = fs::read_to_string(base_dir.join(name)) {
+                if let Ok(s) = DpopSigner::from_pem(&pem) {
+                    candidates.push((name.to_string(), s));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            anyhow::bail!("no usable enroll keypair (dpop_key.pem / dha_dpop_key.pem)");
+        }
+        let dha_signer: Option<DpopSigner> = fs::read_to_string(base_dir.join("dha_dpop_key.pem"))
+            .ok()
+            .and_then(|pem| DpopSigner::from_pem(&pem).ok());
+
+        // 2. Inner registration data (snake_case keys, compact JSON). The
+        //    server requires txid, dha_enroll_jwt and reporting_identifiers.
+        let claims: serde_json::Value = {
+            let parts: Vec<&str> = init_jwt.split('.').collect();
+            let b = parts.get(1).copied().context("Malformed init JWT")?;
+            let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(b)
+                .context("Bad init JWT claims b64")?;
+            serde_json::from_slice(&raw).context("Bad init JWT claims JSON")?
+        };
+        let txid = claims["duo_enrollment_token"].as_str().unwrap_or("").to_string();
+        let ztna_id = claims["ztna_device_id"].as_str().unwrap_or("").to_string();
+        let user_id = claims["oid_user"].as_str().unwrap_or("").to_string();
+        let duo_device_id = claims["duo_device_id"].as_str().unwrap_or("").to_string();
+
+        // Pick the enroll keypair the server actually recorded. Using the DHA
+        // DPoP key here is what made every signature variant fail with
+        // "Payload does not match signature": `enroll_pub_key_hash` and
+        // `dha_pub_key_hash` are two different keys.
+        let enroll_hash = claims["enroll_pub_key_hash"].as_str().unwrap_or("");
+        let (enroll_name, enroll) = candidates
+            .iter()
+            .find(|(_, s)| !enroll_hash.is_empty() && s.jkt() == enroll_hash)
+            .or_else(|| candidates.first())
+            .map(|(n, s)| (n.clone(), s))
+            .context("no enroll keypair candidate")?;
+        println!(
+            "  enroll keypair      : {} (jkt {}{})",
+            enroll_name,
+            enroll.jkt(),
+            if !enroll_hash.is_empty() && enroll.jkt() == enroll_hash {
+                ", matches enroll_pub_key_hash"
+            } else {
+                ", DOES NOT match enroll_pub_key_hash"
+            }
+        );
+
+        // The device signature key is the TPM SSE computer key; advertise its
+        // public half in the payload so the server can verify the signature.
+        let (priv_blob, pub_blob) = resolve_computer_key()?;
+        let device_pub_pem = match std::env::var("OPEN_CISCO_ZTA_PUBKEY_FMT").as_deref() {
+            Ok("enroll-pem") => enroll.public_key_pem()?,
+            Ok("enroll-der") => {
+                use p256::pkcs8::EncodePublicKey as _;
+                let spki = enroll
+                    .signing_key()
+                    .verifying_key()
+                    .to_public_key_der()
+                    .map_err(|e| anyhow::anyhow!("SPKI encode failed: {e}"))?;
+                base64::engine::general_purpose::STANDARD.encode(spki.as_bytes())
+            }
+            Ok("der") => {
+                use p256::pkcs8::EncodePublicKey as _;
+                let spki = enroll
+                    .signing_key()
+                    .verifying_key()
+                    .to_public_key_der()
+                    .map_err(|e| anyhow::anyhow!("SPKI encode failed: {e}"))?;
+                base64::engine::general_purpose::STANDARD.encode(spki.as_bytes())
+            }
+            _ => tpm_pubkey_pem(&pub_blob)?,
+        };
+        {
+            use sha2::{Digest as _, Sha256};
+            let d = Sha256::digest(device_pub_pem.as_bytes());
+            println!(
+                "  device public key   : {} ({} bytes, sha256 {})",
+                if device_pub_pem.starts_with("-----BEGIN") { "PEM" } else { "base64-DER" },
+                device_pub_pem.len(),
+                &base64::engine::general_purpose::STANDARD.encode(&d[..8])
+            );
+        }
+
+        // Official inner payload (IL-verified + server-validated):
+        //   SseRegistrationData DataMembers: "device_public_key",
+        //   "dha_enroll_jwt"; the server additionally requires "txid" and
+        //   "reporting_identifiers" (its 40002 error names exactly these).
+        //   DataContractJsonSerializer emits members in NAME ORDER, compact,
+        //   nulls kept, org_id/user_id as numbers (mirrors the posture JSON
+        //   that the server accepts 3/3). Extra unknown fields are dropped
+        //   server-side before signature verification — that is what made all
+        //   12 earlier signature variants fail (we sent "enroll_json_web_token"
+        //   which does not exist; EnrollJsonWebToken's JSON name is
+        //   "dha_enroll_jwt").
+        let inner = serde_json::json!({
+            "device_public_key": device_pub_pem,
+            "dha_enroll_jwt": init_jwt,
+            "reporting_identifiers": {
+                "akey": serde_json::Value::Null,
+                "compkey": serde_json::Value::Null,
+                "dakey": serde_json::Value::Null,
+                "duo_device_id": duo_device_id,
+                "org_id": org_id.parse::<u64>().unwrap_or(0),
+                "ukey": serde_json::Value::Null,
+                "user_id": user_id.parse::<u64>().unwrap_or(0),
+                "ztna_device_id": ztna_id,
+            },
+            "txid": txid,
+        });
+        let inner_json = if let Ok(raw) = std::env::var("OPEN_CISCO_ZTA_PAYLOAD_JSON") {
+            raw
+        } else if std::env::var("OPEN_CISCO_ZTA_EMPTY_PAYLOAD").is_ok() {
+            "{}".to_string()
+        } else {
+            // Hand-rolled to guarantee byte-exact DataContractJsonSerializer
+            // output: compact, name-ordered, \r\n PEM newlines escaped.
+            let esc = |s: &str| -> String {
+                s.replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('\r', "\\r")
+                    .replace('\n', "\\n")
+            };
+            format!(
+                concat!(
+                    "{{\"device_public_key\":\"{pem}\",",
+                    "\"dha_enroll_jwt\":\"{jwt}\",",
+                    "\"reporting_identifiers\":{{\"akey\":null,\"compkey\":null,",
+                    "\"dakey\":null,\"duo_device_id\":\"{duo}\",\"org_id\":{org},",
+                    "\"ukey\":null,\"user_id\":{usr},\"ztna_device_id\":\"{zid}\"}},",
+                    "\"txid\":\"{tx}\"}}"
+                ),
+                pem = esc(&device_pub_pem),
+                jwt = esc(init_jwt),
+                duo = esc(&duo_device_id),
+                org = org_id.parse::<u64>().unwrap_or(0),
+                usr = user_id.parse::<u64>().unwrap_or(0),
+                zid = esc(&ztna_id),
+                tx = esc(&txid),
+            )
+        };
+        let payload_b64 = STANDARD.encode(inner_json.as_bytes());
+
+        // What exactly gets signed: the raw JSON bytes (default), the base64
+        // text that is transmitted in `base64_payload_data`, or an arbitrary
+        // byte file (OPEN_CISCO_ZTA_SIGN_BYTES) used to test server-side
+        // canonicalisation without changing the transmitted payload.
+        let signed_bytes: Vec<u8> = if let Ok(path) = std::env::var("OPEN_CISCO_ZTA_SIGN_BYTES") {
+            fs::read(&path).with_context(|| format!("read {path}"))?
+        } else if std::env::var("OPEN_CISCO_ZTA_SIGN_B64").is_ok() {
+            payload_b64.as_bytes().to_vec()
+        } else {
+            inner_json.as_bytes().to_vec()
+        };
+
+        // 3. Signatures. Both cover the SAME digest SHA256(SHA256(payload)):
+        //    - device_signature: TPM computer key. Duo `SignData`:
+        //      TpmHash.FromData(SHA256) + re-hash + NCrypt Sign + ASN.1 DER.
+        //    - registration_signature: Software-KSP enroll keypair. Duo
+        //      `SignWithKspKeypair`: ComputeSha256Hash(payload) then
+        //      `ECDsaCng.SignData(hash)` which hashes the hash again (SHA256),
+        //      i.e. ECDSA over SHA256(SHA256(payload)), ASN.1 DER.
+        let payload_bytes: &[u8] = &signed_bytes;
+        let digest = Sha256::digest(Sha256::digest(payload_bytes));
+
+        let device_sig = crate::crypto::tpm_sign::tpm_sign(&priv_blob, &pub_blob, payload_bytes)
+            .context("TPM device signature failed")?;
+        let sig_raw = std::env::var("OPEN_CISCO_ZTA_SIG_RAW").is_ok();
+        let enc = |sig: &p256::ecdsa::Signature| -> String {
+            if sig_raw {
+                STANDARD.encode(sig.to_bytes())
+            } else {
+                STANDARD.encode(sig.to_der())
+            }
+        };
+        let device_sig_b64 = if reg_sig_mode == "dup" {
+            // Diagnosis: sign device_signature with the enroll keypair instead
+            // of the TPM key, to learn which signature the server rejects.
+            // OPEN_CISCO_ZTA_DEVSIG=double|single|dha selects the key/digest.
+            use p256::ecdsa::signature::hazmat::PrehashSigner as _;
+            use p256::ecdsa::signature::Signer as _;
+            let s: p256::ecdsa::Signature = match std::env::var("OPEN_CISCO_ZTA_DEVSIG").as_deref()
+            {
+                Ok("double") => enroll
+                    .signing_key()
+                    .sign_prehash(&digest)
+                    .context("device signature (dup/double) failed")?,
+                Ok("dha") => dha_signer
+                    .as_ref()
+                    .context("no dha_dpop_key.pem for DEVSIG=dha")?
+                    .signing_key()
+                    .sign_prehash(&digest)
+                    .context("device signature (dup/dha) failed")?,
+                _ => enroll.signing_key().sign(payload_bytes),
+            };
+            enc(&s)
+        } else {
+            STANDARD.encode(&device_sig)
+        };
+
+        // registration_signature modes:
+        //   ksp         = ECDSA(SHA256(SHA256(payload))) via the CNG KSP key named
+        //                 by `reg_sig_key` (matches Duo CryptoService exactly).
+        //                 Only valid when enrollInit registered that key's pubkey.
+        //   ksp-only    = same as ksp, but device_signature is null (diagnosis)
+        //   dpop-double = ECDSA(SHA256(SHA256(payload))) with the dha_dpop key
+        //                 (the key registered as `dha_enroll_pubkey`)
+        //   single      = ECDSA(SHA256(payload)) with the dha device key (debug)
+        //   none        = null (debug)
+        let ksp_only = reg_sig_mode == "ksp-only";
+        let reg_sig_b64 = match reg_sig_mode {
+            "none" => serde_json::Value::Null.to_string(),
+            "single" => {
+                use p256::ecdsa::signature::Signer as _;
+                let reg_sig: p256::ecdsa::Signature = enroll.signing_key().sign(payload_bytes);
+                format!("\"{}\"", enc(&reg_sig))
+            }
+            "cng" => {
+                // Legacy experiment: sign with an arbitrary CNG container.
+                let der = crate::crypto::cng_sign::sign_ecdsa_digest_der(reg_sig_key, &digest)
+                    .context("KSP registration signature failed")?;
+                format!("\"{}\"", STANDARD.encode(&der))
+            }
+            "dha" => {
+                // Diagnosis: registration_signature by the DHA DPoP key
+                // (whose thumbprint is the `dha_pub_key_hash` claim).
+                use p256::ecdsa::signature::hazmat::PrehashSigner as _;
+                let reg_sig: p256::ecdsa::Signature = dha_signer
+                    .as_ref()
+                    .context("no dha_dpop_key.pem for --reg-sig dha")?
+                    .signing_key()
+                    .sign_prehash(&digest)
+                    .context("registration signature (dha) failed")?;
+                format!("\"{}\"", enc(&reg_sig))
+            }
+            _ => {
+                // SignWithKspKeypair: ECDSA over SHA256(SHA256(payload)), DER,
+                // using the enroll keypair the server knows.
+                use p256::ecdsa::signature::hazmat::PrehashSigner as _;
+                let reg_sig: p256::ecdsa::Signature = enroll
+                    .signing_key()
+                    .sign_prehash(&digest)
+                    .context("registration signature failed")?;
+                format!("\"{}\"", enc(&reg_sig))
+            }
+        };
+        let reg_sig_val: serde_json::Value = serde_json::from_str(&reg_sig_b64)?;
+
+        if std::env::var("OPEN_CISCO_ZTA_DUMP").is_ok() {
+            let _ = fs::write(base_dir.join("dbg_payload.json"), inner_json.as_bytes());
+            let _ = fs::write(base_dir.join("dbg_signed.bin"), payload_bytes);
+            let _ = fs::write(base_dir.join("dbg_device_sig.b64"), device_sig_b64.as_bytes());
+            let _ = fs::write(
+                base_dir.join("dbg_reg_sig.b64"),
+                reg_sig_val.as_str().unwrap_or("").as_bytes(),
+            );
+            let _ = fs::write(base_dir.join("dbg_device_pub.pem"), device_pub_pem.as_bytes());
+            println!("  dumped payload/signatures into {}", base_dir.display());
+        }
+
+        // 4. POST the secure-payload envelope (same shape as posture reports).
+        let url = format!(
+            "https://{}/v1/dha/{}/registration/complete",
+            dha_base_url.trim_end_matches('/'),
+            org_id
+        );
+        let envelope = serde_json::json!({
+            "secure_payload": {
+                "base64_payload_data": payload_b64,
+                "signatures": {
+                    "device_signature": if ksp_only { serde_json::Value::Null } else { serde_json::json!(device_sig_b64) },
+                    "registration_signature": reg_sig_val,
+                }
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()?;
+        let resp = client
+            .post(&url)
+            .json(&envelope)
+            .send()
+            .await
+            .context("registration/complete request failed")?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!("registration/complete rejected with HTTP {}: {}", status, text);
+        }
+
+        Ok(text)
     }
 
     pub async fn issue_certificate(
         &self,
         acme_dir_url: &str,
         device_id: &str,
+        enrollment_id: &str,
         san_map: &HashMap<String, String>,
         auth_jwt: &str,
         dpop: &DpopSigner,
@@ -352,7 +842,12 @@ impl EnrollmentService {
         tracing::info!("Generating client private key and CSR with SANs: {:?}", san_uris);
         let (priv_key_pem, der_csr) = AcmeClient::generate_key_and_csr(&san_uris, device_id)?;
 
-        let mut acme = AcmeClient::new(acme_dir_url, device_id);
+        let mut acme = AcmeClient::new(acme_dir_url, enrollment_id);
+        if let Ok(path) = std::env::var("OCZ_ACME_ACCOUNT_KEY") {
+            let pem = std::fs::read_to_string(&path)?;
+            acme.set_account_key_pem(&pem)?;
+            println!("  ACME account key: {}", path);
+        }
 
         println!("  [ACME 1/5] Fetching directory from Cisco ACME CA...");
         let dir = acme
@@ -374,15 +869,34 @@ impl EnrollmentService {
             .context("Failed to submit ACME order")?;
 
         println!("  [ACME 4/5] Answering ZTNA challenge with DPoP proof...");
+        let mut answered: Vec<(String, String)> = Vec::new(); // (chall_url, type)
         for authz_url in &order.authorizations {
             let chall = acme
                 .fetch_challenge(authz_url, &dir.new_nonce)
                 .await
                 .context("Failed to fetch ACME authorization challenge")?;
 
-            acme.respond_challenge(&chall.url, &dir.new_nonce, auth_jwt, dpop)
+            let chall_type = chall.r#type.clone();
+            acme.respond_challenge(
+                &chall.url,
+                &dir.new_nonce,
+                auth_jwt,
+                dpop,
+                chall.token.as_deref(),
+                chall.identifier_value.as_deref(),
+            )
+            .await
+            .context("Failed to respond to ACME challenge")?;
+            answered.push((chall.url.clone(), chall_type));
+        }
+
+        // Official alignment: RespondToChallengeHandler polls the challenge
+        // status until "valid" before entering FinalizeOrderHandler (0x90c985).
+        println!("  [ACME 4b/5] Polling challenge status until valid (official flow)...");
+        for (chall_url, chall_type) in &answered {
+            acme.poll_challenge_valid(chall_url, &dir.new_nonce, 20)
                 .await
-                .context("Failed to respond to ACME challenge")?;
+                .with_context(|| format!("Challenge {chall_type} did not become valid"))?;
         }
 
         println!("  [ACME 5/5] Finalizing order and downloading signed mTLS certificate chain...");
@@ -445,5 +959,391 @@ impl EnrollmentService {
         tracing::info!("Saved client private key to {:?}", key_file);
 
         Ok(())
+    }
+
+    /// Build the official renewal JWT (AcmeEnroller::generateRenewalJwt):
+    /// header {typ: JWT, alg: ES256, kid: "2019-01-01", x5c: [leaf, ...]},
+    /// payload {"token": <challenge token>}, ES256 signature via the client
+    /// certificate CNG key.
+    pub fn build_renewal_jwt(
+        token: &str,
+        x5c: &[String],
+        key_container: &str,
+    ) -> Result<String> {
+        use crate::crypto::cng_sign::{self, MS_PLATFORM_CRYPTO_PROVIDER};
+        use sha2::{Digest, Sha256};
+
+        let header = serde_json::json!({
+            "typ": "JWT",
+            "alg": "ES256",
+            "kid": "2019-01-01",
+            "x5c": x5c
+        });
+        let payload = serde_json::json!({ "token": token });
+
+        let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header)?);
+        let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload)?);
+        let input = format!("{h}.{p}");
+
+        let digest = Sha256::digest(input.as_bytes());
+        let sig = cng_sign::sign_ecdsa_digest_raw_prov(key_container, &digest, MS_PLATFORM_CRYPTO_PROVIDER)
+            .context("CNG renewal JWT signing failed (TPM provider)")?;
+        let s = URL_SAFE_NO_PAD.encode(sig);
+
+        Ok(format!("{h}.{p}.{s}"))
+    }
+
+    /// Renewal-mode ACME issuance against an existing (official) enrollment:
+    /// same order flow, but answers the `ztna-renew` challenge with the
+    /// certificate-key-signed renewal JWT (see respond_challenge_renewal).
+    pub async fn issue_certificate_renewal(
+        &self,
+        acme_dir_url: &str,
+        device_id: &str,
+        enrollment_id: &str,
+        san_map: &HashMap<String, String>,
+        dpop: &DpopSigner,
+        key_container: &str,
+        x5c: &[String],
+        output_dir: &Path,
+    ) -> Result<()> {
+        let mut san_uris: Vec<String> = san_map.iter().map(|(k, v)| format!("{}:{}", k, v)).collect();
+        san_uris.sort();
+
+        // ---- Experiment line 2: CSR key reuse ----
+        // OCZ_ACME_CSR_KEY=<pem path>: build the CSR from an existing key
+        // instead of a fresh random one (tests server check that CSR pubkey
+        // matches the device's persisted key).
+        let (priv_key_pem, der_csr) = if let Ok(path) = std::env::var("OCZ_ACME_CSR_KEY") {
+            let pem = std::fs::read_to_string(&path)?;
+            let csr = AcmeClient::generate_csr_from_key_pem(&san_uris, device_id, &pem)?;
+            println!("  CSR built from existing key: {}", path);
+            (pem, csr)
+        } else {
+            tracing::info!("Generating client private key and CSR with SANs: {:?}", san_uris);
+            AcmeClient::generate_key_and_csr(&san_uris, device_id)?
+        };
+
+        let mut acme = AcmeClient::new(acme_dir_url, enrollment_id);
+        if let Ok(path) = std::env::var("OCZ_ACME_ACCOUNT_KEY") {
+            let pem = std::fs::read_to_string(&path)?;
+            acme.set_account_key_pem(&pem)?;
+            println!("  ACME account key: {}", path);
+        }
+        // ---- Experiment line 1: CNG-backed account key ----
+        // OCZ_ACME_ACCOUNT_CNG=<container>: sign ACME JWS with a persisted
+        // hardware key (official-agent parity). Provider defaults to the
+        // Microsoft Platform Crypto Provider; override with
+        // OCZ_ACME_ACCOUNT_CNG_PROVIDER.
+        #[cfg(target_os = "windows")]
+        if let Ok(container) = std::env::var("OCZ_ACME_ACCOUNT_CNG") {
+            let provider = std::env::var("OCZ_ACME_ACCOUNT_CNG_PROVIDER")
+                .unwrap_or_else(|_| crate::crypto::cng_sign::MS_PLATFORM_CRYPTO_PROVIDER.to_string());
+            acme.set_account_key_cng(&container, &provider)?;
+            println!("  ACME account key (CNG): {} / {}", container, provider);
+        }
+
+        println!("  [ACME 1/5] Fetching directory from Cisco ACME CA...");
+        let dir = acme
+            .fetch_directory()
+            .await
+            .context("Failed to fetch ACME directory")?;
+
+        println!("  [ACME 2/5] Registering ACME account with Cisco CA...");
+        let account_url = acme
+            .create_account(&dir.new_account, &dir.new_nonce)
+            .await
+            .context("Failed to create ACME account")?;
+        tracing::info!("Registered ACME account: {}", account_url);
+
+        println!("  [ACME 3/5] Submitting certificate order (ZtnaUriList)...");
+        let (order_url, order) = acme
+            .submit_order(&dir.new_order, &dir.new_nonce, san_map)
+            .await
+            .context("Failed to submit ACME order")?;
+
+        // ---- Experiment line 3: list all server-offered challenge types ----
+        if std::env::var("OCZ_ACME_LIST_CHALLENGES").is_ok() {
+            for authz_url in &order.authorizations {
+                match acme.list_challenge_types(authz_url, &dir.new_nonce).await {
+                    Ok(types) => {
+                        println!("  [challenges offered] {:?}", types.iter().map(|t| &t.0).collect::<Vec<_>>());
+                    }
+                    Err(e) => println!("  [challenges list failed] {}", e),
+                }
+            }
+        }
+
+        // ---- Experiment line 3: prefer ztna-c-renew when offered ----
+        // OCZ_ACME_PREFER_C_RENEW=1: if the server offers ztna-c-renew, answer
+        // that instead of ztna-renew (both use the same renewal JWT path in
+        // the official HandleChallenge handler).
+        let prefer_c_renew = std::env::var("OCZ_ACME_PREFER_C_RENEW")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        println!("  [ACME 4/5] Answering renewal challenge with renewal JWT...");
+        let mut answered_renew: Vec<String> = Vec::new();
+        for authz_url in &order.authorizations {
+            let wanted = if prefer_c_renew { "ztna-c-renew" } else { "ztna-renew" };
+            let chall = match acme
+                .fetch_challenge_typed(authz_url, &dir.new_nonce, wanted)
+                .await
+            {
+                Ok(c) => c,
+                Err(e) if prefer_c_renew => {
+                    println!("  ztna-c-renew not offered ({}), falling back to ztna-renew", e);
+                    acme.fetch_challenge_typed(authz_url, &dir.new_nonce, "ztna-renew")
+                        .await
+                        .context("Failed to fetch ztna-renew challenge")?
+                }
+                Err(e) => return Err(e).context("Failed to fetch ztna-renew challenge"),
+            };
+            println!("  answering challenge type: {}", chall.r#type);
+            let token = chall.token.clone().unwrap_or_default();
+            let renewal_jwt = Self::build_renewal_jwt(&token, x5c, key_container)
+                .context("Failed to build renewal JWT")?;
+            println!("  renewal JWT: {}...", renewal_jwt.chars().take(60).collect::<String>());
+
+            acme.respond_challenge_renewal(&chall.url, &dir.new_nonce, &renewal_jwt, dpop)
+                .await
+                .context("Failed to respond to ztna-renew challenge")?;
+            answered_renew.push(chall.url.clone());
+        }
+
+        // Official alignment: poll the challenge status until "valid" before
+        // finalizing (RespondToChallengeHandler 0x90c985).
+        println!("  [ACME 4b/5] Polling challenge status until valid (official flow)...");
+        for chall_url in &answered_renew {
+            acme.poll_challenge_valid(chall_url, &dir.new_nonce, 20)
+                .await
+                .with_context(|| format!("Challenge {chall_url} did not become valid"))?;
+        }
+
+        println!("  [ACME 5/5] Finalizing order and downloading signed mTLS certificate chain...");
+        let finalized = acme
+            .finalize_order(&order.finalize, &dir.new_nonce, &der_csr)
+            .await
+            .context("Failed to finalize ACME order")?;
+
+        let valid_order = if finalized.status == "valid" && finalized.certificate.is_some() {
+            finalized
+        } else {
+            acme.poll_order_valid(&order_url, &dir.new_nonce, 15)
+                .await
+                .context("Failed waiting for ACME order validation")?
+        };
+
+        let cert_url = valid_order
+            .certificate
+            .context("ACME order has no certificate URL")?;
+
+        let cert_chain_pem = acme
+            .download_certificate(&cert_url, &dir.new_nonce)
+            .await
+            .context("Failed to download issued certificate chain")?;
+
+        let cert_file = output_dir.join("client_cert_renewed.pem");
+        let key_file = output_dir.join("client_key_renewed.pem");
+
+        fs::create_dir_all(output_dir)
+            .with_context(|| format!("Failed to create output directory {:?}", output_dir))?;
+        fs::write(&key_file, priv_key_pem.as_bytes())
+            .with_context(|| format!("Failed to write private key to {:?}", key_file))?;
+        fs::write(&cert_file, cert_chain_pem.as_bytes())
+            .with_context(|| format!("Failed to write certificate chain to {:?}", cert_file))?;
+
+        println!("  [+] Renewal challenge accepted — certificate chain downloaded!");
+        Ok(())
+    }
+}
+
+/// Resolves the TPM computer key blobs (the device key Duo enrolled for this
+/// machine and verifies signatures against). Picks the oldest key set in
+/// `C:\ProgramData\Duo\Keys` — the one created at original provisioning; keys
+/// from later re-registrations are newer and not computer-attested.
+#[cfg(target_os = "windows")]
+fn resolve_computer_key() -> Result<(Vec<u8>, Vec<u8>)> {    const DUO_KEYS_DIR: &str = r"C:\ProgramData\Duo\Keys";
+    let dir = Path::new(DUO_KEYS_DIR);
+
+    let mut privs: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+    for entry in fs::read_dir(dir).with_context(|| format!("cannot list {}", dir.display()))? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str() {
+            if name.starts_with("privatekey-") {
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                privs.push((mtime, entry.path()));
+            }
+        }
+    }
+    privs.sort();
+    // Diagnostic: pin a specific key set, e.g.
+    // OPEN_CISCO_ZTA_COMPUTER_KEY=<base64-encoded-TPMT_PUBLIC>
+    if let Ok(want) = std::env::var("OPEN_CISCO_ZTA_COMPUTER_KEY") {
+        if let Some(found) = privs.iter().find(|(_, p)| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.contains(&want))
+                .unwrap_or(false)
+        }) {
+            let priv_path = found.1.clone();
+            let suffix = priv_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix("privatekey-"))
+                .context("bad privatekey blob name")?
+                .to_string();
+            let pub_path = dir.join(format!("publickey-{}", suffix));
+            println!("  computer key        : {}", suffix);
+            return Ok((
+                fs::read(&priv_path).with_context(|| format!("read {}", priv_path.display()))?,
+                fs::read(&pub_path).with_context(|| format!("read {}", pub_path.display()))?,
+            ));
+        }
+        anyhow::bail!("no privatekey-* blob matching {want}");
+    }
+    let (_, priv_path) = privs
+        .first()
+        .cloned()
+        .context("no privatekey-* blob found in Duo keys dir")?;
+
+    let suffix = priv_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix("privatekey-"))
+        .context("bad privatekey blob name")?
+        .to_string();
+    let pub_path = dir.join(format!("publickey-{}", suffix));
+    println!("  computer key        : {}", suffix);
+
+    Ok((
+        fs::read(&priv_path).with_context(|| format!("read {}", priv_path.display()))?,
+        fs::read(&pub_path).with_context(|| format!("read {}", pub_path.display()))?,
+    ))
+}
+
+/// Exports a TPM `TPMT_PUBLIC` ECC P-256 key as a PEM `PUBLIC KEY` string,
+/// mirroring Duo's `ExportTpmEcdsaPublicKeyAsPem`
+/// (`ExportTpmEcdsaPublicKeyAsCng` → `ExportCngPublicKeyAsAsn1Der` →
+/// `ExportDerKeyAsPem`). The result is what `SseRegistrationData.DevicePublicKey`
+/// carries (a `string`, per the field signature `06 0e`).
+fn tpm_pubkey_pem(pub_blob: &[u8]) -> Result<String> {
+    let u16_at = |i: usize| -> Result<u16> {
+        if i + 2 > pub_blob.len() {
+            anyhow::bail!("TPMT_PUBLIC truncated at offset {i}");
+        }
+        Ok(u16::from_be_bytes([pub_blob[i], pub_blob[i + 1]]))
+    };
+    let need = |i: usize, n: usize| -> Result<()> {
+        if i + n > pub_blob.len() {
+            anyhow::bail!("TPMT_PUBLIC truncated at offset {i} (+{n})");
+        }
+        Ok(())
+    };
+
+    let mut i = 0usize;
+    let typ = u16_at(0)?;
+    if typ != 0x0023 {
+        anyhow::bail!("TPM key is not ECC (type {typ:#06x})");
+    }
+    i += 2; // type
+    i += 2; // nameAlg
+    i += 4; // objectAttributes
+    let policy = u16_at(i)? as usize;
+    i += 2 + policy;
+    let sym = u16_at(i)?;
+    i += 2;
+    if sym != 0x0010 {
+        i += 4; // keyBits + mode
+    }
+    let scheme = u16_at(i)?;
+    i += 2;
+    if scheme != 0x0010 {
+        i += 2; // hashAlg
+    }
+    let _curve = u16_at(i)?;
+    i += 2;
+    let kdf = u16_at(i)?;
+    i += 2;
+    if kdf != 0x0010 {
+        i += 2; // hashAlg
+    }
+
+    let xl = u16_at(i)? as usize;
+    i += 2;
+    need(i, xl)?;
+    let x = &pub_blob[i..i + xl];
+    i += xl;
+    let yl = u16_at(i)? as usize;
+    i += 2;
+    need(i, yl)?;
+    let y = &pub_blob[i..i + yl];
+
+    if x.len() != 32 || y.len() != 32 {
+        anyhow::bail!("unexpected P-256 coordinate sizes x={} y={}", x.len(), y.len());
+    }
+
+    // SubjectPublicKeyInfo { AlgorithmIdentifier{id-ecPublicKey, prime256v1},
+    // BIT STRING { 0x00, 0x04 || X || Y } }
+    let mut point = Vec::with_capacity(65);
+    point.push(0x04);
+    point.extend_from_slice(x);
+    point.extend_from_slice(y);
+
+    let mut bitstring = Vec::with_capacity(3 + point.len());
+    bitstring.push(0x03);
+    bitstring.push((point.len() + 1) as u8);
+    bitstring.push(0x00);
+    bitstring.extend_from_slice(&point);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&[
+        0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86,
+        0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+    ]);
+    body.extend_from_slice(&bitstring);
+
+    let mut der = Vec::with_capacity(body.len() + 2);
+    der.push(0x30);
+    der.push(body.len() as u8);
+    der.extend_from_slice(&body);
+
+    // PEM with CRLF line endings and 64-column base64, as Duo emits.
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&der);
+    let mut pem = String::from("-----BEGIN PUBLIC KEY-----\r\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(chunk)?);
+        pem.push_str("\r\n");
+    }
+    pem.push_str("-----END PUBLIC KEY-----");
+    Ok(pem)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dha_dump_redacts_credentials() {
+        let jwt = ["ey", "J", "abc", ".", "def", ".", "ghi"].concat();
+        let bearer = ["abc", ".", "def", ".", "ghi"].concat();
+        let headers = vec![
+            ("Dpop".to_string(), jwt.clone()),
+            ("Authorization".to_string(), format!("Bearer {bearer}")),
+            ("SSE-Enroll-JWT-Type".to_string(), "JWT".to_string()),
+        ];
+        let body = format!("{{\"dha_jwt\":\"{jwt}\",\"hint\":\"Bearer {bearer}\"}}");
+        let dump = format_dha_dump(http::StatusCode::OK, &headers, &body);
+
+        assert!(dump.contains("Dpop: <redacted>"), "{dump}");
+        assert!(dump.contains("Authorization: <redacted>"), "{dump}");
+        assert!(dump.contains("SSE-Enroll-JWT-Type: JWT"), "{dump}");
+        assert!(!dump.contains(&jwt), "JWT leaked: {dump}");
+        assert!(!dump.contains(&bearer), "Bearer leaked: {dump}");
+        assert!(dump.contains("<redacted-jwt>"), "{dump}");
+        assert!(dump.contains("Bearer <redacted>"), "{dump}");
     }
 }

@@ -1,15 +1,52 @@
+# Build output
 /target
 /dist
+/.build
+/build
+
+# Backups and artifacts
+*.bak
+*.bak-*
+*.orig
+*.rej
+*.etl
+*.pcap
+*.pcapng
+*.zip
+*.7z
+*.exe
+*.dll
+*.pdb
+*.dSYM
+
+# Logs
+logs/
+*.log
+
+# Secrets and machine identity
 *.pem
 *.key
 *.crt
 *.pfx
 *.p12
-*.bin
+*.p8
 enrollment.json
 ztna_config.json
+proxy_cookies.json
+proxy_auth_token
+proxy_auth_token_*
+proxy_reauth_url.txt
+sso_jwt.txt
+dr_jwt.txt
+dha_*
+init_jwt.txt
+done_jwt.txt
+posture_payload.json
 machine_id
 .env
+
+# Editor/OS
 .idea/
 .vscode/
-
+.DS_Store
+Thumbs.db

@@ -1,0 +1,123 @@
+From e7511186e651419ad9c5609800a0b8ca939fe5ee Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Mon, 7 Dec 2026 23:00:02 +0800
+Subject: [PATCH] build(deps): add Windows CNG/rustls dependency set
+
+---
+ Cargo.lock | 25 +++++++++++++++++++++++++
+ Cargo.toml | 12 ++++++++++--
+ 2 files changed, 35 insertions(+), 2 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index e980ac8..657b153 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -477,6 +477,12 @@ version = "1.0.7"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
+ 
++[[package]]
++name = "foldhash"
++version = "0.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
++
+ [[package]]
+ name = "foreign-types"
+ version = "0.3.2"
+@@ -1117,6 +1123,8 @@ dependencies = [
+  "rand 0.8.8",
+  "rcgen",
+  "reqwest",
++ "rustls",
++ "rustls-pki-types",
+  "schannel",
+  "semver",
+  "serde",
+@@ -1125,11 +1133,15 @@ dependencies = [
+  "sha2",
+  "tokio",
+  "tokio-openssl",
++ "tokio-rustls",
++ "tokio-schannel",
+  "tracing",
+  "tracing-subscriber",
+  "tun",
+  "url",
+  "uuid",
++ "webpki-roots",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -1543,6 +1555,7 @@ version = "0.23.46"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+ dependencies = [
++ "log",
+  "once_cell",
+  "ring",
+  "rustls-pki-types",
+@@ -1655,6 +1668,8 @@ version = "1.0.154"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+ dependencies = [
++ "foldhash",
++ "indexmap",
+  "itoa",
+  "memchr",
+  "serde",
+@@ -1980,6 +1995,16 @@ dependencies = [
+  "tokio",
+ ]
+ 
++[[package]]
++name = "tokio-schannel"
++version = "0.2.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b3c80887a2dffb6573765d9a571a6d01256b5eb5e517d2211b09e685f15f6183"
++dependencies = [
++ "schannel",
++ "tokio",
++]
++
+ [[package]]
+ name = "tokio-util"
+ version = "0.7.20"
+diff --git a/Cargo.toml b/Cargo.toml
+index b068374..c948583 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -7,7 +7,6 @@ description = "High-performance alternative client for Cisco Secure Access ZTNA"
+ readme = "README.md"
+ license = "GPL-3.0-or-later"
+ repository = "https://github.com/LittleCrabby/open-cisco-zta"
+-homepage = "https://github.com/LittleCrabby/open-cisco-zta"
+ keywords = ["cisco", "ztna", "vpn", "proxy", "networking"]
+ categories = ["command-line-utilities", "network-programming"]
+ 
+@@ -63,7 +62,7 @@ http-body-util = "0.1"
+ ipnet = { version = "2.9", features = ["serde"] }
+ 
+ serde = { version = "1.0", features = ["derive"] }
+-serde_json = "1.0"
++serde_json = { version = "1.0", features = ["preserve_order"] }
+ serde_urlencoded = "0.7"
+ uuid = { version = "1.10", features = ["v4"] }
+ rand = "0.8"
+@@ -76,6 +75,15 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
+ 
+ [target.'cfg(target_os = "windows")'.dependencies]
+ schannel = "0.1"
++tokio-schannel = "0.2"
++# rustls + CNG signer: a TLS stack that bypasses the Windows Schannel TLS 1.3
++# post-handshake failure against the Cisco ZPC proxy, while still using the
++# official (TPM-protected, non-exportable) client certificate in place.
++rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
++tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
++rustls-pki-types = "1"
++webpki-roots = "1"
++windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+ 
+ [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+ tun = { version = "0.6", features = ["async"] }

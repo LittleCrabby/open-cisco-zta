@@ -1,0 +1,813 @@
+From ad6552c166369ca278e6f67028cae9c2201c7686 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <ztna-standardization@localhost>
+Date: Tue, 8 Dec 2026 01:25:47 +0800
+Subject: [PATCH] fix(security): bound proxy cookie lifetime and redact
+ credentials in logs
+
+- Parse Set-Cookie Max-Age (preferred) and Expires, defaulting session
+  cookies to 45 minutes and capping every expiry at 24 hours.
+- Treat Max-Age <= 0 and past Expires as deletion; replace same-name
+  cookies and drop expired entries on capture.
+- Anchor legacy expires=0 cookies loaded from disk to the cookie file
+  mtime so they cannot be replayed forever, and never send expired
+  cookies in the Cookie header.
+- Remove the 400-byte SSO token exchange response dump; log only
+  status, content type and length, and keep response bodies out of
+  errors.
+- Make the OCZ_DUMP_DHA dump opt-in and write it under
+  <ConfigDir>/debug instead of C:/tmp, masking JWT/Bearer values and
+  sensitive headers (including dpop) via the shared redaction helpers.
+- Add unit tests for TTL parsing, expiry filtering, legacy anchoring
+  and log redaction.
+---
+ src/control/enroll.rs          |  94 +++++++--
+ src/dataplane/mux.rs           | 122 ++++++++++--
+ src/dataplane/proxy_auth.rs    |  30 ++-
+ src/dataplane/proxy_cookies.rs | 348 +++++++++++++++++++++++++++------
+ 4 files changed, 503 insertions(+), 91 deletions(-)
+
+diff --git a/src/control/enroll.rs b/src/control/enroll.rs
+index 7354007..f146df1 100644
+--- a/src/control/enroll.rs
++++ b/src/control/enroll.rs
+@@ -38,6 +38,31 @@ pub struct SsoClaims {
+     pub identifiers: HashMap<String, String>,
+ }
+ 
++/// Build a redacted DHA response dump for opt-in protocol debugging.
++/// Header names come from the shared sensitive list; JWT/Bearer values inside
++/// the body and non-sensitive headers are masked as well.
++fn format_dha_dump(
++    status: http::StatusCode,
++    headers: &[(String, String)],
++    body: &str,
++) -> String {
++    let mut dump = format!("status: {}\r\n", status);
++    for (name, value) in headers {
++        if crate::dataplane::mux::is_sensitive_header(name) {
++            dump.push_str(&format!("{}: <redacted>\r\n", name));
++        } else {
++            dump.push_str(&format!(
++                "{}: {}\r\n",
++                name,
++                crate::dataplane::mux::redact_secrets(value)
++            ));
++        }
++    }
++    dump.push_str("\r\n");
++    dump.push_str(&crate::dataplane::mux::redact_secrets(body));
++    dump
++}
++
+ pub struct EnrollmentService {
+     bootstrap_url: String,
+ }
+@@ -348,6 +373,12 @@ impl EnrollmentService {
+             .await?;
+ 
+         let status = resp.status();
++        let content_type = resp
++            .headers()
++            .get(CONTENT_TYPE)
++            .and_then(|v| v.to_str().ok())
++            .unwrap_or("")
++            .to_string();
+         let jwt_type = resp
+             .headers()
+             .get("SSE-Enroll-JWT-Type")
+@@ -355,7 +386,11 @@ impl EnrollmentService {
+             .unwrap_or("")
+             .to_string();
+         // Raw response dump for protocol analysis, opt-in via OCZ_DUMP_DHA=1.
+-        let dump_headers: Vec<(String, String)> = if std::env::var("OCZ_DUMP_DHA").ok().as_deref() == Some("1") {
++        // Disabled by default. Writes under <ConfigDir>/debug (the installer
++        // restricts ConfigDir to SYSTEM + Administrators) and redacts JWT and
++        // Bearer values before touching disk.
++        let dump_enabled = std::env::var("OCZ_DUMP_DHA").ok().as_deref() == Some("1");
++        let dump_headers: Vec<(String, String)> = if dump_enabled {
+             resp.headers()
+                 .iter()
+                 .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+@@ -364,25 +399,26 @@ impl EnrollmentService {
+             Vec::new()
+         };
+         let text = resp.text().await?;
+-        if !dump_headers.is_empty() {
+-            const SENSITIVE: &[&str] = &["set-cookie", "cookie", "authorization", "dpop", "proxy-authorization"];
+-            let mut dump = format!("status: {}\r\n", status);
+-            for (k, v) in &dump_headers {
+-                let lowered = k.to_ascii_lowercase();
+-                if SENSITIVE.contains(&lowered.as_str()) {
+-                    dump.push_str(&format!("{}: <redacted>\r\n", k));
+-                } else {
+-                    dump.push_str(&format!("{}: {}\r\n", k, v));
+-                }
++        if dump_enabled {
++            let debug_dir = crate::config::ConfigManager::default_dir().join("debug");
++            if fs::create_dir_all(&debug_dir).is_ok() {
++                let dump = format_dha_dump(status, &dump_headers, &text);
++                let _ = fs::write(debug_dir.join("dha_reg_response_dump.txt"), dump.as_bytes());
+             }
+-            dump.push_str("\r\n");
+-            dump.push_str(&text);
+-            let _ = std::fs::write("C:/tmp/dha_reg_response_dump.txt", &dump);
+         }
+ 
+         if !status.is_success() {
+-            tracing::error!("DHA registration failed with status {}: {}", status, text);
+-            bail!("DHA registration rejected with HTTP {}: {}", status, text);
++            tracing::error!(
++                "DHA registration failed with status {} (content-type {}, {} bytes)",
++                status,
++                if content_type.is_empty() {
++                    "<none>"
++                } else {
++                    content_type.as_str()
++                },
++                text.len()
++            );
++            bail!("DHA registration rejected with HTTP {}", status);
+         }
+ 
+         tracing::info!("DHA registration succeeded (SSE-Enroll-JWT-Type: {})", jwt_type);
+@@ -1285,3 +1321,29 @@ fn tpm_pubkey_pem(pub_blob: &[u8]) -> Result<String> {
+     pem.push_str("-----END PUBLIC KEY-----");
+     Ok(pem)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn dha_dump_redacts_credentials() {
++        let jwt = ["ey", "J", "abc", ".", "def", ".", "ghi"].concat();
++        let bearer = ["abc", ".", "def", ".", "ghi"].concat();
++        let headers = vec![
++            ("Dpop".to_string(), jwt.clone()),
++            ("Authorization".to_string(), format!("Bearer {bearer}")),
++            ("SSE-Enroll-JWT-Type".to_string(), "JWT".to_string()),
++        ];
++        let body = format!("{{\"dha_jwt\":\"{jwt}\",\"hint\":\"Bearer {bearer}\"}}");
++        let dump = format_dha_dump(http::StatusCode::OK, &headers, &body);
++
++        assert!(dump.contains("Dpop: <redacted>"), "{dump}");
++        assert!(dump.contains("Authorization: <redacted>"), "{dump}");
++        assert!(dump.contains("SSE-Enroll-JWT-Type: JWT"), "{dump}");
++        assert!(!dump.contains(&jwt), "JWT leaked: {dump}");
++        assert!(!dump.contains(&bearer), "Bearer leaked: {dump}");
++        assert!(dump.contains("<redacted-jwt>"), "{dump}");
++        assert!(dump.contains("Bearer <redacted>"), "{dump}");
++    }
++}
+diff --git a/src/dataplane/mux.rs b/src/dataplane/mux.rs
+index 24bfcb1..6581dc5 100644
+--- a/src/dataplane/mux.rs
++++ b/src/dataplane/mux.rs
+@@ -69,24 +69,94 @@ fn retry_backoff(attempt: usize) -> Duration {
+     Duration::from_millis(250u64 << shift)
+ }
+ 
++/// Headers whose values must never reach a log or debug dump.
++const SENSITIVE_HEADERS: &[&str] = &[
++    "authorization",
++    "proxy-authorization",
++    "cookie",
++    "set-cookie",
++    "proxy-authenticate",
++    "www-authenticate",
++    "dpop",
++];
++
++/// Returns true for credential-bearing headers. Shared by the HTTP/2 proxy
++/// logging path and the enrollment debug dumps so the two cannot drift apart.
++pub(crate) fn is_sensitive_header(name: &str) -> bool {
++    SENSITIVE_HEADERS
++        .iter()
++        .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
++}
++
++/// Mask JWT and Bearer values inside arbitrary text (response bodies, header
++/// values that are not on the sensitive list, debug payloads).
++pub(crate) fn redact_secrets(input: &str) -> String {
++    fn find_ci(haystack: &str, needle: &str) -> Option<usize> {
++        haystack
++            .as_bytes()
++            .windows(needle.len())
++            .position(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
++    }
++
++    let mut out = String::with_capacity(input.len());
++    let mut rest = input;
++    loop {
++        let bearer = find_ci(rest, "bearer ");
++        let jwt = rest.find("eyJ");
++        let next = match (bearer, jwt) {
++            (None, None) => {
++                out.push_str(rest);
++                break;
++            }
++            (Some(b), None) => (b, true),
++            (None, Some(j)) => (j, false),
++            (Some(b), Some(j)) => {
++                if b <= j {
++                    (b, true)
++                } else {
++                    (j, false)
++                }
++            }
++        };
++
++        let (pos, is_bearer) = next;
++        out.push_str(&rest[..pos]);
++        if is_bearer {
++            out.push_str("Bearer <redacted>");
++            let after = &rest[pos + "bearer ".len()..];
++            let end = after
++                .find(|c: char| {
++                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '}' | ']')
++                })
++                .unwrap_or(after.len());
++            rest = &after[end..];
++        } else {
++            out.push_str("<redacted-jwt>");
++            let after = &rest[pos..];
++            let end = after
++                .find(|c: char| {
++                    !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
++                })
++                .unwrap_or(after.len());
++            rest = &after[end..];
++        }
++    }
++    out
++}
++
+ /// Format headers for logs without leaking credentials or session cookies.
+ fn redacted_headers(headers: &HeaderMap) -> String {
+-    const SENSITIVE: &[&str] = &[
+-        "authorization",
+-        "proxy-authorization",
+-        "cookie",
+-        "set-cookie",
+-        "proxy-authenticate",
+-        "www-authenticate",
+-    ];
+     headers
+         .iter()
+         .map(|(name, value)| {
+-            let lower = name.as_str().to_ascii_lowercase();
+-            if SENSITIVE.contains(&lower.as_str()) {
++            if is_sensitive_header(name.as_str()) {
+                 format!("{}: <redacted>", name)
+             } else {
+-                format!("{}: {}", name, value.to_str().unwrap_or("<binary>"))
++                format!(
++                    "{}: {}",
++                    name,
++                    redact_secrets(value.to_str().unwrap_or("<binary>"))
++                )
+             }
+         })
+         .collect::<Vec<_>>()
+@@ -861,4 +931,34 @@ mod tests {
+             http::StatusCode::PROXY_AUTHENTICATION_REQUIRED
+         ));
+     }
++
++    #[test]
++    fn redacted_headers_masks_dpop_and_authorization() {
++        let mut headers = HeaderMap::new();
++        headers.insert("authorization", "Bearer eyJabc.def.ghi".parse().unwrap());
++        headers.insert("dpop", "eyJproof.header.signature".parse().unwrap());
++        headers.insert("x-request-id", "abc-123".parse().unwrap());
++
++        let out = redacted_headers(&headers);
++        assert!(out.contains("authorization: <redacted>"), "{out}");
++        assert!(out.contains("dpop: <redacted>"), "{out}");
++        assert!(out.contains("x-request-id: abc-123"), "{out}");
++        assert!(!out.contains("eyJ"), "credential leaked: {out}");
++    }
++
++    #[test]
++    fn redact_secrets_masks_jwt_and_bearer_text() {
++        let jwt = ["ey", "J", "abc", ".", "def", ".", "ghi"].concat();
++        let bearer = ["abc", ".", "def", ".", "ghi"].concat();
++        let text = format!(
++            "{{\"access_token\":\"{}\",\"hint\":\"Bearer {}\",\"safe\":\"ok\"}}",
++            jwt, bearer
++        );
++        let out = redact_secrets(&text);
++        assert!(!out.contains(&jwt), "JWT leaked: {out}");
++        assert!(!out.contains(&bearer), "Bearer token leaked: {out}");
++        assert!(out.contains("<redacted-jwt>"), "{out}");
++        assert!(out.contains("Bearer <redacted>"), "{out}");
++        assert!(out.contains("\"safe\":\"ok\""), "{out}");
++    }
+ }
+diff --git a/src/dataplane/proxy_auth.rs b/src/dataplane/proxy_auth.rs
+index 12014f0..1f5f04d 100644
+--- a/src/dataplane/proxy_auth.rs
++++ b/src/dataplane/proxy_auth.rs
+@@ -260,16 +260,17 @@ pub async fn exchange_auth_code(
+ 
+     let parsed = parse_http1(&response_bytes)?;
+     tracing::info!(
+-        "SSO token exchange response: {} bytes, status={}, head={:?}",
+-        response_bytes.len(),
++        "SSO token exchange response: status={}, content_type={}, {} bytes",
+         parsed.status,
+-        String::from_utf8_lossy(&response_bytes[..response_bytes.len().min(400)])
++        parsed.content_type.as_deref().unwrap_or("<none>"),
++        response_bytes.len()
+     );
+     if parsed.status != 200 {
+         bail!(
+-            "SSO token exchange failed with HTTP {}: {}",
++            "SSO token exchange failed with HTTP {} ({} bytes, content-type {})",
+             parsed.status,
+-            parsed.body
++            response_bytes.len(),
++            parsed.content_type.as_deref().unwrap_or("<none>")
+         );
+     }
+     let json: serde_json::Value =
+@@ -284,6 +285,7 @@ pub async fn exchange_auth_code(
+ 
+ struct RawHttp1 {
+     status: u16,
++    content_type: Option<String>,
+     body: String,
+ }
+ 
+@@ -307,12 +309,15 @@ fn parse_http1(raw: &[u8]) -> Result<RawHttp1> {
+         .unwrap_or(0);
+ 
+     let mut chunked = false;
++    let mut content_type = None;
+     for line in header_part.lines().skip(1) {
+         if let Some((k, v)) = line.split_once(':') {
+             if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                 && v.to_lowercase().contains("chunked")
+             {
+                 chunked = true;
++            } else if k.trim().eq_ignore_ascii_case("content-type") {
++                content_type = Some(v.trim().to_string());
+             }
+         }
+     }
+@@ -324,6 +329,7 @@ fn parse_http1(raw: &[u8]) -> Result<RawHttp1> {
+     };
+     Ok(RawHttp1 {
+         status,
++        content_type,
+         body: String::from_utf8_lossy(&body).into_owned(),
+     })
+ }
+@@ -412,3 +418,17 @@ pub fn stored_token_endpoint() -> (String, String, String) {
+         .unwrap_or_else(|| "https://login.ztna.sse.cisco.com/callback".to_string());
+     (host, path, callback)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn parse_http1_extracts_status_and_content_type() {
++        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
++        let parsed = parse_http1(raw).expect("parse");
++        assert_eq!(parsed.status, 200);
++        assert_eq!(parsed.content_type.as_deref(), Some("application/json"));
++        assert_eq!(parsed.body, "{}");
++    }
++}
+diff --git a/src/dataplane/proxy_cookies.rs b/src/dataplane/proxy_cookies.rs
+index 61cfe48..77b633d 100644
+--- a/src/dataplane/proxy_cookies.rs
++++ b/src/dataplane/proxy_cookies.rs
+@@ -20,11 +20,17 @@ use http::header::{HeaderMap, SET_COOKIE};
+ 
+ const COOKIE_FILE: &str = "proxy_cookies.json";
+ 
+-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
++/// Cookies without `Max-Age`/`Expires` are treated as 45-minute sessions.
++const DEFAULT_TTL_SECS: u64 = 45 * 60;
++/// No cookie may live longer than 24 hours from the moment it is parsed.
++const MAX_TTL_SECS: u64 = 24 * 60 * 60;
++
++#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+ struct StoredCookie {
+     name: String,
+     value: String,
+-    /// Unix epoch seconds after which the cookie must not be sent (0 = session cookie).
++    /// Unix epoch seconds after which the cookie must not be sent (0 = legacy
++    /// session cookie loaded from an old file; resolved against file mtime).
+     #[serde(default)]
+     expires: u64,
+ }
+@@ -45,9 +51,17 @@ fn store() -> &'static RwLock<Store> {
+     STORE.get_or_init(|| {
+         let mut map = Store::new();
+         if let Some(dir) = BASE_DIR.get() {
+-            if let Ok(text) = fs::read_to_string(dir.join(COOKIE_FILE)) {
++            let path = dir.join(COOKIE_FILE);
++            let now = now_epoch();
++            if let Ok(text) = fs::read_to_string(&path) {
++                let issued_at = fs::metadata(&path)
++                    .ok()
++                    .and_then(|m| m.modified().ok())
++                    .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
++                    .map(|d| d.as_secs())
++                    .unwrap_or(now);
+                 if let Ok(parsed) = serde_json::from_str::<Store>(&text) {
+-                    map = parsed;
++                    map = normalize_loaded(parsed, issued_at, now);
+                 }
+             }
+         }
+@@ -116,28 +130,92 @@ fn parse_http_date_utc(s: &str) -> Option<u64> {
+     Some(secs)
+ }
+ 
+-fn parse_set_cookie(raw: &str) -> Option<StoredCookie> {
++#[derive(Debug)]
++enum ParsedSetCookie {
++    Set(StoredCookie),
++    Delete(String),
++}
++
++/// Parse a `Set-Cookie` value into either a store action or a deletion.
++///
++/// Precedence and limits:
++///   * `Max-Age` wins over `Expires`;
++///   * `Max-Age <= 0` deletes the cookie immediately;
++///   * a past `Expires` also deletes it;
++///   * with neither attribute the cookie gets a 45-minute TTL;
++///   * every expiry is capped at 24 hours from `now`.
++fn parse_set_cookie(raw: &str, now: u64) -> Option<ParsedSetCookie> {
+     let mut parts = raw.split(';');
+     let pair = parts.next()?.trim();
+     let (name, value) = pair.split_once('=')?;
+     let name = name.trim().to_string();
+     let value = value.trim().to_string();
+-    if name.is_empty() || value.is_empty() {
++    if name.is_empty() {
+         return None;
+     }
+-    let mut expires = 0u64;
++
++    let mut max_age: Option<i64> = None;
++    let mut expires_attr: Option<u64> = None;
+     for attr in parts {
+         let attr = attr.trim();
+-        if let Some(v) = attr
+-            .strip_prefix("Expires=")
+-            .or_else(|| attr.strip_prefix("expires="))
+-        {
+-            if let Some(t) = parse_http_date_utc(v) {
+-                expires = t;
++        let Some((key, val)) = attr.split_once('=') else {
++            continue;
++        };
++        let key = key.trim();
++        if key.eq_ignore_ascii_case("max-age") {
++            if let Ok(age) = val.trim().trim_matches('"').parse::<i64>() {
++                max_age = Some(age);
+             }
++        } else if key.eq_ignore_ascii_case("expires") {
++            if let Some(t) = parse_http_date_utc(val) {
++                expires_attr = Some(t);
++            }
++        }
++    }
++
++    let expires = if let Some(age) = max_age {
++        if age <= 0 {
++            return Some(ParsedSetCookie::Delete(name));
++        }
++        now.saturating_add((age as u64).min(MAX_TTL_SECS))
++    } else if let Some(t) = expires_attr {
++        if t <= now {
++            return Some(ParsedSetCookie::Delete(name));
+         }
++        t.min(now.saturating_add(MAX_TTL_SECS))
++    } else {
++        now.saturating_add(DEFAULT_TTL_SECS)
++    };
++
++    // An empty value is a deletion even if the attributes were not explicit.
++    if value.is_empty() {
++        return Some(ParsedSetCookie::Delete(name));
+     }
+-    Some(StoredCookie { name, value, expires })
++
++    Some(ParsedSetCookie::Set(StoredCookie {
++        name,
++        value,
++        expires,
++    }))
++}
++
++/// Apply one `Set-Cookie` to a bucket, removing same-name and expired entries.
++/// Returns true when the bucket changed and should be persisted.
++fn apply_captured(bucket: &mut Vec<StoredCookie>, raw: &str, now: u64) -> bool {
++    let Some(parsed) = parse_set_cookie(raw, now) else {
++        return false;
++    };
++    let before = bucket.clone();
++    match parsed {
++        ParsedSetCookie::Delete(name) => {
++            bucket.retain(|c| c.name != name && c.expires > now);
++        }
++        ParsedSetCookie::Set(cookie) => {
++            bucket.retain(|c| c.name != cookie.name && c.expires > now);
++            bucket.push(cookie);
++        }
++    }
++    *bucket != before
+ }
+ 
+ /// Record every `Set-Cookie` returned by the proxy for `host`.
+@@ -152,26 +230,21 @@ pub fn capture(host: &str, headers: &HeaderMap) {
+         let bucket = guard.entry(host.to_string()).or_default();
+         for raw in headers.get_all(SET_COOKIE) {
+             let Ok(raw) = raw.to_str() else { continue };
+-            let Some(cookie) = parse_set_cookie(raw) else { continue };
+-            bucket.retain(|c| c.name != cookie.name && (c.expires == 0 || c.expires > now));
+-            bucket.push(cookie);
+-            changed = true;
++            if apply_captured(bucket, raw, now) {
++                changed = true;
++            }
+         }
+-        bucket.retain(|c| c.expires == 0 || c.expires > now);
+         if changed {
+             persist_locked(&guard);
+         }
+     }
+ }
+ 
+-/// The `Cookie` header value to echo for `host`, if any live cookies exist.
+-pub fn cookie_header(host: &str) -> Option<String> {
+-    let now = now_epoch();
+-    let guard = store().read().ok()?;
+-    let bucket = guard.get(host)?;
++/// Serialize the live cookies of a bucket. Expired entries are never sent.
++fn live_cookie_header(bucket: &[StoredCookie], now: u64) -> Option<String> {
+     let live: Vec<String> = bucket
+         .iter()
+-        .filter(|c| c.expires == 0 || c.expires > now)
++        .filter(|c| c.expires > now)
+         .map(|c| format!("{}={}", c.name, c.value))
+         .collect();
+     if live.is_empty() {
+@@ -181,17 +254,60 @@ pub fn cookie_header(host: &str) -> Option<String> {
+     }
+ }
+ 
++/// A legacy session cookie (`expires == 0`) is anchored to the cookie file's
++/// mtime: it gets the default TTL from then, never an unlimited lifetime.
++fn normalize_loaded(map: Store, issued_at: u64, now: u64) -> Store {
++    let mut out = Store::new();
++    for (host, cookies) in map {
++        let mut kept = Vec::new();
++        for mut cookie in cookies {
++            if cookie.expires == 0 {
++                cookie.expires = issued_at.saturating_add(DEFAULT_TTL_SECS);
++            }
++            if cookie.expires > now {
++                kept.push(cookie);
++            }
++        }
++        if !kept.is_empty() {
++            out.insert(host, kept);
++        }
++    }
++    out
++}
++
++/// The `Cookie` header value to echo for `host`, if any live cookies exist.
++pub fn cookie_header(host: &str) -> Option<String> {
++    let now = now_epoch();
++    let guard = store().read().ok()?;
++    let bucket = guard.get(host)?;
++    live_cookie_header(bucket, now)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    const NOW: u64 = 1_800_000_000; // 2027-01-15T08:00:00Z
++
++    fn parsed(raw: &str) -> ParsedSetCookie {
++        parse_set_cookie(raw, NOW).expect("cookie should parse")
++    }
++
++    fn stored(raw: &str) -> StoredCookie {
++        match parsed(raw) {
++            ParsedSetCookie::Set(cookie) => cookie,
++            ParsedSetCookie::Delete(name) => panic!("expected Set for {name}, got Delete"),
++        }
++    }
++
+     #[test]
+     fn test_parse_set_cookie_posture() {
+-        let raw = "posture-cookie=eyJhbGciOiJub25lIn0.eyJzdWIiOiJkdW1teSJ9.; Expires=Fri, 04 Dec 2026 09:31:32 GMT; Path=/; Secure";
+-        let c = parse_set_cookie(raw).expect("should parse");
+-        assert_eq!(c.name, "posture-cookie");
+-        assert!(c.value.starts_with("eyJ"));
+-        assert!(c.expires > 1_700_000_000);
++        let raw = "posture-cookie=eyJhbGciOiJub25lIn0.eyJzdWIiOiJkdW1teSJ9.; Expires=Fri, 04 Dec 2026 09:31:32 GMT; Path=/; Secure";
++        // 2026-12-04 is in the past relative to NOW, so this deletes.
++        match parsed(raw) {
++            ParsedSetCookie::Delete(name) => assert_eq!(name, "posture-cookie"),
++            ParsedSetCookie::Set(_) => panic!("expired cookie must delete"),
++        }
+     }
+ 
+     #[test]
+@@ -202,36 +318,150 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn test_cookie_header_order_and_expiry() {
+-        let map: Store = [
+-            (
+-                "proxy".to_string(),
+-                vec![
+-                    StoredCookie {
+-                        name: "a".into(),
+-                        value: "1".into(),
+-                        expires: 0,
+-                    },
+-                    StoredCookie {
+-                        name: "b".into(),
+-                        value: "2".into(),
+-                        expires: now_epoch() + 3600,
+-                    },
+-                    StoredCookie {
+-                        name: "dead".into(),
+-                        value: "3".into(),
+-                        expires: now_epoch() - 10,
+-                    },
+-                ],
+-            ),
+-        ]
++    fn max_age_takes_priority_over_expires() {
++        let cookie = stored("a=1; Max-Age=120; Expires=Wed, 09 Jun 2100 10:18:14 GMT");
++        assert_eq!(cookie.expires, NOW + 120);
++    }
++
++    #[test]
++    fn default_ttl_is_45_minutes() {
++        let cookie = stored("session=value");
++        assert_eq!(cookie.expires, NOW + 45 * 60);
++    }
++
++    #[test]
++    fn expiry_is_capped_at_24_hours() {
++        let by_max_age = stored("a=1; Max-Age=200000");
++        assert_eq!(by_max_age.expires, NOW + 24 * 60 * 60);
++
++        let by_expires = stored("b=2; Expires=Wed, 09 Jun 2100 10:18:14 GMT");
++        assert_eq!(by_expires.expires, NOW + 24 * 60 * 60);
++    }
++
++    #[test]
++    fn max_age_zero_or_negative_deletes() {
++        assert!(matches!(
++            parsed("a=1; Max-Age=0"),
++            ParsedSetCookie::Delete(name) if name == "a"
++        ));
++        assert!(matches!(
++            parsed("a=1; Max-Age=-1"),
++            ParsedSetCookie::Delete(name) if name == "a"
++        ));
++
++        let mut bucket = vec![StoredCookie {
++            name: "a".into(),
++            value: "old".into(),
++            expires: NOW + 60,
++        }];
++        assert!(apply_captured(&mut bucket, "a=gone; Max-Age=0", NOW));
++        assert!(bucket.is_empty());
++    }
++
++    #[test]
++    fn capture_replaces_same_name_and_drops_expired() {
++        let mut bucket = vec![
++            StoredCookie {
++                name: "a".into(),
++                value: "old".into(),
++                expires: NOW + 60,
++            },
++            StoredCookie {
++                name: "dead".into(),
++                value: "x".into(),
++                expires: NOW - 1,
++            },
++            StoredCookie {
++                name: "b".into(),
++                value: "keep".into(),
++                expires: NOW + 60,
++            },
++        ];
++        assert!(apply_captured(&mut bucket, "a=new; Max-Age=120", NOW));
++        assert_eq!(bucket.len(), 2);
++        assert!(bucket.iter().any(|c| c.name == "b"));
++        let a = bucket.iter().find(|c| c.name == "a").expect("a present");
++        assert_eq!(a.value, "new");
++        assert_eq!(a.expires, NOW + 120);
++        assert!(!bucket.iter().any(|c| c.name == "dead"));
++    }
++
++    #[test]
++    fn same_name_replacement_is_reported_as_change() {
++        let mut bucket = vec![StoredCookie {
++            name: "a".into(),
++            value: "old".into(),
++            expires: NOW + 60,
++        }];
++        // A same-size replacement still has to be persisted to disk.
++        assert!(apply_captured(&mut bucket, "a=new; Max-Age=120", NOW));
++        assert_eq!(bucket.len(), 1);
++        assert_eq!(bucket[0].value, "new");
++    }
++
++    #[test]
++    fn old_session_cookie_is_not_replayed_forever() {
++        let map: Store = [(
++            "proxy".to_string(),
++            vec![StoredCookie {
++                name: "s".into(),
++                value: "v".into(),
++                expires: 0,
++            }],
++        )]
+         .into_iter()
+         .collect();
+-        let live: Vec<String> = map["proxy"]
+-            .iter()
+-            .filter(|c| c.expires == 0 || c.expires > now_epoch())
+-            .map(|c| format!("{}={}", c.name, c.value))
+-            .collect();
+-        assert_eq!(live.join("; "), "a=1; b=2");
++
++        // File written two hours ago: the 45-minute default TTL has elapsed.
++        let old = normalize_loaded(map.clone(), NOW - 2 * 60 * 60, NOW);
++        assert!(old.is_empty(), "stale session cookie must not load");
++
++        // File written ten minutes ago: still inside the 45-minute window.
++        let recent = normalize_loaded(map, NOW - 10 * 60, NOW);
++        assert_eq!(recent["proxy"][0].expires, NOW - 10 * 60 + 45 * 60);
++    }
++
++    #[test]
++    fn expired_cookie_is_not_sent() {
++        let bucket = vec![
++            StoredCookie {
++                name: "live".into(),
++                value: "1".into(),
++                expires: NOW + 1,
++            },
++            StoredCookie {
++                name: "dead".into(),
++                value: "2".into(),
++                expires: NOW - 1,
++            },
++            StoredCookie {
++                name: "legacy".into(),
++                value: "3".into(),
++                expires: 0,
++            },
++        ];
++        assert_eq!(live_cookie_header(&bucket, NOW).as_deref(), Some("live=1"));
++    }
++
++    #[test]
++    fn cookie_header_order_and_expiry() {
++        let bucket = vec![
++            StoredCookie {
++                name: "a".into(),
++                value: "1".into(),
++                expires: NOW + 60,
++            },
++            StoredCookie {
++                name: "b".into(),
++                value: "2".into(),
++                expires: NOW + 120,
++            },
++            StoredCookie {
++                name: "dead".into(),
++                value: "3".into(),
++                expires: NOW - 10,
++            },
++        ];
++        assert_eq!(live_cookie_header(&bucket, NOW).as_deref(), Some("a=1; b=2"));
+     }
+ }
+-- 
+2.56.1.windows.2
+

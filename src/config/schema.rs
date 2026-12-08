@@ -42,6 +42,12 @@ pub struct EnrollmentState {
     pub client_cert_alias: Option<String>,
     #[serde(default)]
     pub os_profile: Option<String>,
+    /// Origin of the client mTLS identity. `None` (or `"pem"`) means the
+    /// locally enrolled PEM files; `"windows-store"` means the certificate is
+    /// read from the Windows certificate store (TPM-backed, non-exportable),
+    /// imported from an official Cisco Secure Client enrollment.
+    #[serde(default)]
+    pub cert_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -147,30 +147,51 @@ impl AutoCookieCapture {
         let helper_script = r#"
 import sys, json, time, urllib.request, asyncio, websockets
 
-async def grab_cookie(port, timeout=180):
+DIAG = open(r"C:\\tmp\\capture_diag.log", "a", encoding="utf-8")
+def diag(msg):
+    DIAG.write(time.strftime("[%H:%M:%S] ") + str(msg) + "\n")
+    DIAG.flush()
+
+async def grab_cookie(port, timeout=600):
     start = time.time()
     while time.time() - start < timeout:
         try:
             req = urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=1)
             tabs = json.loads(req.read().decode())
             for tab in tabs:
+                if tab.get("type") not in ("page", None, ""):
+                    continue
                 ws_url = tab.get("webSocketDebuggerUrl")
-                if not ws_url: continue
-                async with websockets.connect(ws_url) as ws:
-                    await ws.send(json.dumps({
-                        "id": 1,
-                        "method": "Network.getCookies",
-                        "params": {"urls": ["https://enroll-ui.ztna.sse.cisco.com", "https://enroll.ztna.sse.cisco.com"]}
-                    }))
-                    resp = json.loads(await ws.recv())
-                    cookies = resp.get("result", {}).get("cookies", [])
-                    for c in cookies:
-                        if c.get("name") == "elb-sso-jwt" and c.get("value"):
-                            print(c["value"])
-                            return
-        except Exception:
-            pass
+                if not ws_url:
+                    continue
+                try:
+                    async with websockets.connect(ws_url, open_timeout=3) as ws:
+                        # Network.getAllCookies returns ALL cookies in the
+                        # browser session (no URL filter) — the elb-sso-jwt
+                        # cookie may be scoped to enroll-ui or a parent domain.
+                        await ws.send(json.dumps({
+                            "id": 77,
+                            "method": "Network.getAllCookies",
+                            "params": {}
+                        }))
+                        # CRITICAL: recv() in a loop and match by id — CDP
+                        # pushes event messages before our response arrives.
+                        for _ in range(100):
+                            msg = json.loads(await ws.recv())
+                            if msg.get("id") == 77:
+                                cookies = msg.get("result", {}).get("cookies", [])
+                                diag(f"tab {tab.get('url','')[:60]}: {len(cookies)} cookies: {[c['name'] for c in cookies][:20]}")
+                                for c in cookies:
+                                    if c.get("name") == "elb-sso-jwt" and c.get("value"):
+                                        print(c["value"])
+                                        return
+                                break
+                except Exception as e:
+                    diag(f"tab {tab.get('url','')[:60]}: ws error {e}")
+        except Exception as e:
+            diag(f"/json error {e}")
         await asyncio.sleep(1)
+    diag("TIMEOUT: no elb-sso-jwt cookie seen")
 
 asyncio.run(grab_cookie(int(sys.argv[1])))
 "#;

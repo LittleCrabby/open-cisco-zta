@@ -1,0 +1,9 @@
+0001-build-deps.patch
+0002-windows-cng-tpm-identity.patch
+0003-enrollment-dpop-acme.patch
+0004-posture-keepalive.patch
+0005-proxy-auth-cookies.patch
+0006-http2-retry-redaction.patch
+0007-p1-hardening.patch
+0008-tpm-create-key.patch
+0009-reauth-browser-capture.patch

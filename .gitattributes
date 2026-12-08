@@ -1,0 +1,20 @@
+* text=auto eol=lf
+
+*.rs text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.md text eol=lf
+*.ps1 text eol=lf
+*.psm1 text eol=lf
+*.cmd text eol=lf
+*.bat text eol=lf
+*.patch text eol=lf
+*.series text eol=lf
+
+*.exe binary
+*.dll binary
+*.pdb binary
+*.zip binary
+*.etl binary
+*.pcap binary
+*.pcapng binary

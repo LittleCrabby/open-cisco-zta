@@ -1,0 +1,256 @@
+From 96979ced37b5e69c64a7b198ab1ed59627327e97 Mon Sep 17 00:00:00 2001
+From: ZTNA Standardization <zcmdoc@localhost>
+Date: Tue, 8 Dec 2026 15:20:16 +0800
+Subject: [PATCH] feat(tpm): create the computer key in-process
+ (tpm-create-key)
+
+Add TPM2_Create under Duo's deterministic storage primary to emit the 96-byte TPM2B_PRIVATE and 88-byte ECDSA/SHA-256 TPMT_PUBLIC pair, and a `tpm-create-key` subcommand that writes them in Duo computer-key format. DHA accepts these keys; ACME certificate issuance remains a separate server-side policy decision.
+---
+ src/crypto/tpm_sign.rs | 103 +++++++++++++++++++++++++++++++++++++++++
+ src/main.rs            |  79 +++++++++++++++++++++++++++++++
+ 2 files changed, 182 insertions(+)
+
+diff --git a/src/crypto/tpm_sign.rs b/src/crypto/tpm_sign.rs
+index 13f2d48..174dbab 100644
+--- a/src/crypto/tpm_sign.rs
++++ b/src/crypto/tpm_sign.rs
+@@ -24,6 +24,7 @@ use anyhow::{bail, Context, Result};
+ const ST_NO_SESSIONS: u16 = 0x8001;
+ const ST_SESSIONS: u16 = 0x8002;
+ const CC_CREATE_PRIMARY: u32 = 0x0000_0131;
++const CC_CREATE: u32 = 0x0000_0153;
+ const CC_LOAD: u32 = 0x0000_0157;
+ const CC_SIGN: u32 = 0x0000_015D;
+ const CC_FLUSH_CONTEXT: u32 = 0x0000_0165;
+@@ -41,6 +42,8 @@ const ST_HASHCHECK: u16 = 0x8024;
+ // FixedTPM|FixedParent|SensitiveDataOrigin|UserWithAuth|Restricted|Decrypt
+ // (values per TSS.Net ObjectAttr — cross-verified against a real TPM dump)
+ const DUO_PRIMARY_ATTRS: u32 = 0x0003_0072;
++// FixedTPM|FixedParent|SensitiveDataOrigin|UserWithAuth|Sign (no restricted).
++const SIGN_KEY_ATTRS: u32 = 0x0004_0072;
+ 
+ /// Signs `data` with the TPM-resident key described by the Duo key blobs.
+ /// Returns the minimal DER-encoded ECDSA signature.
+@@ -56,6 +59,26 @@ pub fn tpm_sign(priv_blob: &[u8], pub_blob: &[u8], data: &[u8]) -> Result<Vec<u8
+     }
+ }
+ 
++/// Creates a TPM-resident ECDSA P-256 signing key under Duo's deterministic
++/// storage primary and returns the pair in Duo's on-disk shape:
++/// `(TPM2B_PRIVATE including its size prefix, TPMT_PUBLIC without it)`.
++///
++/// The 88-byte public area uses an `ECDSA/SHA-256` scheme, matching the Duo
++/// computer-key files; the matching private area is 96 bytes. Devices that
++/// never installed the official client can use this pair for DHA device
++/// registration. Note that Cisco ACME still decides separately whether to
++/// issue a client certificate for the device.
++pub fn create_signing_key() -> Result<(Vec<u8>, Vec<u8>)> {
++    #[cfg(target_os = "windows")]
++    {
++        windows::create_signing_key()
++    }
++    #[cfg(not(target_os = "windows"))]
++    {
++        bail!("TPM key creation is only implemented on Windows (TBS API)")
++    }
++}
++
+ #[cfg(target_os = "windows")]
+ mod windows {
+     use super::*;
+@@ -297,6 +320,69 @@ mod windows {
+         command(CC_CREATE_PRIMARY, &[RH_OWNER], true, &params)
+     }
+ 
++    /// `TPMT_PUBLIC` template for the SSE computer signing key. Empty `unique`
++    /// is required because `SensitiveDataOrigin` lets the TPM generate it; the
++    /// resulting public area is 88 bytes, the size Duo's `publickey-*` files
++    /// have (the ECDSA scheme adds two bytes over a scheme-NULL key).
++    pub(super) fn signing_template() -> Vec<u8> {
++        let mut public = Vec::new();
++        public.extend(ALG_ECC.to_be_bytes());
++        public.extend(ALG_SHA256.to_be_bytes());
++        public.extend(SIGN_KEY_ATTRS.to_be_bytes());
++        public.extend(0u16.to_be_bytes()); // authPolicy size 0
++        public.extend(ALG_NULL.to_be_bytes()); // symmetric NULL (signing key)
++        public.extend(ALG_ECDSA.to_be_bytes()); // scheme ECDSA
++        public.extend(ALG_SHA256.to_be_bytes()); // scheme hash
++        public.extend(CURVE_NIST_P256.to_be_bytes());
++        public.extend(ALG_NULL.to_be_bytes()); // kdf NULL
++        public.extend(0u16.to_be_bytes()); // unique.x size 0
++        public.extend(0u16.to_be_bytes()); // unique.y size 0
++        public
++    }
++
++    pub(super) fn create_signing_key() -> Result<(Vec<u8>, Vec<u8>)> {
++        let tbs = Tbs::connect().context("failed to open TBS context")?;
++
++        let resp = tbs.submit(&create_primary_cmd(), 8192)?;
++        let parent = u32::from_be_bytes([resp[10], resp[11], resp[12], resp[13]]);
++
++        // TPM2B_SENSITIVE_CREATE: empty userAuth, empty data.
++        let mut params = Vec::new();
++        params.extend(4u16.to_be_bytes());
++        params.extend(0u16.to_be_bytes());
++        params.extend(0u16.to_be_bytes());
++        let public = signing_template();
++        params.extend((public.len() as u16).to_be_bytes());
++        params.extend_from_slice(&public);
++        params.extend(0u16.to_be_bytes()); // outsideInfo size 0
++        params.extend([0u8; 4]); // TPML_PCR_SELECTION { count = 0 }
++
++        let resp = tbs.submit(&command(CC_CREATE, &[parent], true, &params), 8192)?;
++        tbs.flush(parent);
++
++        // TPMS_CREATION_DATA follows outPublic; only the first two TPMS are used.
++        let tag = u16::from_be_bytes([resp[0], resp[1]]);
++        let p = if tag == ST_SESSIONS {
++            &resp[14..]
++        } else {
++            &resp[10..]
++        };
++        let plen = u16::from_be_bytes([p[0], p[1]]) as usize;
++        if p.len() < 2 + plen + 2 {
++            bail!("TPM2_Create response truncated (outPrivate)");
++        }
++        let priv_blob = p[..2 + plen].to_vec();
++        let q = &p[2 + plen..];
++        let ulen = u16::from_be_bytes([q[0], q[1]]) as usize;
++        if q.len() < 2 + ulen {
++            bail!("TPM2_Create response truncated (outPublic)");
++        }
++        // Callers store TPM2B_PRIVATE as-is and TPMT_PUBLIC without its size
++        // prefix, which is exactly how the Duo key files are shaped.
++        let pub_blob = q[2..2 + ulen].to_vec();
++        Ok((priv_blob, pub_blob))
++    }
++
+     /// Minimal ASN.1 DER `SEQUENCE(INTEGER r, INTEGER s)` (with sign padding).
+     pub(super) fn der_ecdsa(r: &[u8], s: &[u8]) -> Vec<u8> {
+         let r = der_integer(r);
+@@ -380,4 +466,21 @@ mod tests {
+         // public starts with ECC type
+         assert_eq!(&params[8..10], &0x0023u16.to_be_bytes());
+     }
++
++    #[test]
++    fn test_signing_template_layout() {
++        let t = crate::crypto::tpm_sign::windows::signing_template();
++        // 88 bytes is the size of Duo's publickey-* files.
++        assert_eq!(t.len(), 88);
++        assert_eq!(&t[0..2], &0x0023u16.to_be_bytes()); // ECC
++        assert_eq!(&t[2..4], &0x000Bu16.to_be_bytes()); // SHA-256 nameAlg
++        assert_eq!(
++            u32::from_be_bytes([t[4], t[5], t[6], t[7]]),
++            0x0004_0072
++        ); // sign attrs
++        // scheme = ECDSA (0x0018) + hash SHA-256, not NULL.
++        assert_eq!(&t[12..14], &0x0018u16.to_be_bytes());
++        assert_eq!(&t[14..16], &0x000Bu16.to_be_bytes());
++        assert_eq!(&t[16..18], &0x0003u16.to_be_bytes()); // P-256
++    }
+ }
+diff --git a/src/main.rs b/src/main.rs
+index 9a26ba1..a16e5eb 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -248,6 +248,21 @@ enum Commands {
+         #[arg(long, help = "Read the token from this file instead of prompting")]
+         token_file: Option<PathBuf>,
+     },
++
++    #[command(about = "Create a TPM-resident ECDSA P-256 key under the Duo storage primary and write the private/public blobs (Duo computer-key format)")]
++    TpmCreateKey {
++        #[arg(long, default_value = r"C:\ProgramData\Duo\Keys", help = "Directory to write privatekey-* / publickey-*")]
++        out_dir: PathBuf,
++
++        #[arg(long, help = "File-name suffix (default: current unix timestamp)")]
++        suffix: Option<String>,
++
++        #[arg(long, help = "Overwrite existing files")]
++        force: bool,
++
++        #[arg(long, help = "Sign a test message with the new key and report the result")]
++        sign_test: bool,
++    },
+ }
+ 
+ #[tokio::main]
+@@ -343,6 +358,12 @@ async fn main() -> Result<()> {
+             cmd_import_official(&config_mgr, enrollment, config).await
+         }
+         Commands::Auth { token_file } => cmd_auth(&config_mgr, token_file).await,
++        Commands::TpmCreateKey {
++            out_dir,
++            suffix,
++            force,
++            sign_test,
++        } => cmd_tpm_create_key(out_dir, suffix, force, sign_test).await,
+     };
+ 
+     // Allow a brief window (up to 400ms) for background update task to finish saving cache if pending
+@@ -2316,3 +2337,61 @@ async fn cmd_auth(mgr: &ConfigManager, token_file: Option<PathBuf>) -> Result<()
+     Ok(())
+ }
+ 
++async fn cmd_tpm_create_key(
++    out_dir: PathBuf,
++    suffix: Option<String>,
++    force: bool,
++    sign_test: bool,
++) -> Result<()> {
++    use open_cisco_zta::crypto::tpm_sign;
++
++    let suffix = suffix.unwrap_or_else(|| {
++        let secs = std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .map(|d| d.as_secs())
++            .unwrap_or(0);
++        secs.to_string()
++    });
++    let priv_path = out_dir.join(format!("privatekey-{}", suffix));
++    let pub_path = out_dir.join(format!("publickey-{}", suffix));
++    if !force && (priv_path.exists() || pub_path.exists()) {
++        anyhow::bail!(
++            "Refusing to overwrite {} / {} (pass --force)",
++            priv_path.display(),
++            pub_path.display()
++        );
++    }
++
++    let (priv_blob, pub_blob) =
++        tpm_sign::create_signing_key().context("failed to create TPM signing key")?;
++
++    fs::create_dir_all(&out_dir)
++        .with_context(|| format!("failed to create {}", out_dir.display()))?;
++    fs::write(&priv_path, &priv_blob)
++        .with_context(|| format!("failed to write {}", priv_path.display()))?;
++    fs::write(&pub_path, &pub_blob)
++        .with_context(|| format!("failed to write {}", pub_path.display()))?;
++
++    println!("[+] Created TPM-resident ECDSA P-256 key under the Duo storage primary");
++    println!(
++        "    private: {} ({} bytes, TPM2B_PRIVATE)",
++        priv_path.display(),
++        priv_blob.len()
++    );
++    println!(
++        "    public : {} ({} bytes, TPMT_PUBLIC)",
++        pub_path.display(),
++        pub_blob.len()
++    );
++
++    if sign_test {
++        let sig = tpm_sign::tpm_sign(&priv_blob, &pub_blob, b"open-cisco-zta tpm self-test")
++            .context("TPM self-test signing failed")?;
++        println!("[+] Self-test signature OK ({} bytes DER)", sig.len());
++    }
++
++    println!("    Note: DHA-accepted; Cisco ACME still decides separately whether to issue a");
++    println!("    certificate, and a device that never enrolled officially is normally rejected.");
++    Ok(())
++}
++
+-- 
+2.56.1.windows.2
+

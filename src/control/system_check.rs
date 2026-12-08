@@ -2,6 +2,7 @@ use anyhow::{bail, Result};
 use std::collections::BTreeSet;
 
 /// Checks if `enroll` is mistakenly being run with root/sudo privileges.
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
 pub fn check_enroll_privileges(allow_root: bool) -> Result<()> {
     #[cfg(target_os = "linux")]
     {

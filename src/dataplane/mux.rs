@@ -22,22 +22,146 @@ pub use crate::dataplane::stream::*;
 /// Maximum time to establish a new TCP + mTLS + HTTP/2 connection to the Cisco ZPC proxy.
 const H2_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Type-erased async IO stream used to unify the OpenSSL and Schannel TLS
+/// backends (re-exported from crypto).
+use crate::crypto::AsyncIo;
+
 /// Maximum time to wait for `h2::client::SendRequest::ready()` on a cached connection.
 const H2_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum time to wait for an HTTP/2 `CONNECT` or `CONNECT-UDP` response header from the proxy
 /// on the final attempt.
-const H2_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const H2_CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// Fast per-stream timeout for initial `HTTP/2 CONNECT` / `CONNECT-UDP` attempts so a stream
-/// routed to a stalled on-premises ZTA Connector (which takes ~7.15s to return `504 Gateway Timeout`)
-/// is cancelled (`RST_STREAM`) and retried on a fresh stream in 2.5s without tearing down the
-/// shared HTTP/2 connection.
-const H2_FAST_CONNECT_TIMEOUT: Duration = Duration::from_millis(2500);
+/// First-attempt timeout. A stalled on-premises ZTA Connector returns `504 Gateway Timeout`
+/// after roughly 7.15s, so 12s keeps that case inside the first attempt while failing much
+/// faster than the previous fixed 35s value.
+const H2_FIRST_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Timeout for intermediate retries: longer than the first attempt, still bounded.
+const H2_RETRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum number of `HTTP/2 CONNECT` / `CONNECT-UDP` attempts across transient connection errors
 /// or upstream ZTA connector gateway errors (`502` / `503` / `504`).
 const H2_MAX_CONNECT_ATTEMPTS: usize = 3;
+
+/// Per-attempt timeout. The final attempt gets the full configured timeout; earlier attempts
+/// fail fast and consume the retry budget.
+fn connect_attempt_timeout(
+    attempt: usize,
+    has_more_attempts: bool,
+    final_timeout: Duration,
+) -> Duration {
+    if !has_more_attempts {
+        return final_timeout;
+    }
+    let timeout = if attempt == 0 {
+        H2_FIRST_CONNECT_TIMEOUT
+    } else {
+        H2_RETRY_CONNECT_TIMEOUT
+    };
+    timeout.min(final_timeout)
+}
+
+/// Exponential backoff before retrying: 250ms, 500ms, 1s, capped at 2s.
+fn retry_backoff(attempt: usize) -> Duration {
+    let shift = attempt.min(3) as u32;
+    Duration::from_millis(250u64 << shift)
+}
+
+/// Headers whose values must never reach a log or debug dump.
+const SENSITIVE_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "proxy-authenticate",
+    "www-authenticate",
+    "dpop",
+];
+
+/// Returns true for credential-bearing headers. Shared by the HTTP/2 proxy
+/// logging path and the enrollment debug dumps so the two cannot drift apart.
+pub(crate) fn is_sensitive_header(name: &str) -> bool {
+    SENSITIVE_HEADERS
+        .iter()
+        .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
+}
+
+/// Mask JWT and Bearer values inside arbitrary text (response bodies, header
+/// values that are not on the sensitive list, debug payloads).
+pub(crate) fn redact_secrets(input: &str) -> String {
+    fn find_ci(haystack: &str, needle: &str) -> Option<usize> {
+        haystack
+            .as_bytes()
+            .windows(needle.len())
+            .position(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    loop {
+        let bearer = find_ci(rest, "bearer ");
+        let jwt = rest.find("eyJ");
+        let next = match (bearer, jwt) {
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+            (Some(b), None) => (b, true),
+            (None, Some(j)) => (j, false),
+            (Some(b), Some(j)) => {
+                if b <= j {
+                    (b, true)
+                } else {
+                    (j, false)
+                }
+            }
+        };
+
+        let (pos, is_bearer) = next;
+        out.push_str(&rest[..pos]);
+        if is_bearer {
+            out.push_str("Bearer <redacted>");
+            let after = &rest[pos + "bearer ".len()..];
+            let end = after
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '}' | ']')
+                })
+                .unwrap_or(after.len());
+            rest = &after[end..];
+        } else {
+            out.push_str("<redacted-jwt>");
+            let after = &rest[pos..];
+            let end = after
+                .find(|c: char| {
+                    !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                })
+                .unwrap_or(after.len());
+            rest = &after[end..];
+        }
+    }
+    out
+}
+
+/// Format headers for logs without leaking credentials or session cookies.
+fn redacted_headers(headers: &HeaderMap) -> String {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            if is_sensitive_header(name.as_str()) {
+                format!("{}: <redacted>", name)
+            } else {
+                format!(
+                    "{}: {}",
+                    name,
+                    redact_secrets(value.to_str().unwrap_or("<binary>"))
+                )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 /// Returns `true` if `status` indicates a transient upstream ZTA Connector / gateway failure
 /// (`502 Bad Gateway`, `503 Service Unavailable`, `504 Gateway Timeout`) that should be retried
@@ -199,6 +323,7 @@ pub struct Http2MuxTransport {
     proxy_port: u16,
     cert_path: Option<PathBuf>,
     key_path: Option<PathBuf>,
+    use_store_identity: bool,
     flow_provider: Arc<dyn FlowMetadataProvider>,
     cached_client: Arc<RwLock<Option<CachedH2Client>>>,
     connecting_lock: Arc<Mutex<()>>,
@@ -212,6 +337,7 @@ impl Http2MuxTransport {
         proxy_port: u16,
         cert_path: Option<PathBuf>,
         key_path: Option<PathBuf>,
+        use_store_identity: bool,
         flow_provider: Option<Arc<dyn FlowMetadataProvider>>,
     ) -> Self {
         Self {
@@ -219,6 +345,7 @@ impl Http2MuxTransport {
             proxy_port,
             cert_path,
             key_path,
+            use_store_identity,
             flow_provider: flow_provider
                 .unwrap_or_else(|| Arc::new(DefaultAcidexProvider::new())),
             cached_client: Arc::new(RwLock::new(None)),
@@ -292,8 +419,25 @@ impl Http2MuxTransport {
 
         let cert_opt = self.cert_path.as_deref().filter(|p| p.exists());
         let key_opt = self.key_path.as_deref().filter(|p| p.exists());
+
+        // On Windows, if there is no software PEM key but a Cisco ZTNA
+        // certificate exists in the certificate store (TPM-protected key),
+        // use rustls with an in-place CNG signer. Windows Schannel fails on
+        // this proxy's TLS 1.3 post-handshake messages (SEC_E_DECRYPT_FAILURE).
+        // Otherwise use the OpenSSL/PEM path.
+        #[cfg(target_os = "windows")]
+        let use_store_identity = self.use_store_identity
+            && key_opt.is_none()
+            && crate::crypto::schannel_identity::identity_available();
+        #[cfg(not(target_os = "windows"))]
+        let use_store_identity = false;
+
         let tls_cfg = TlsConfig::for_h2(cert_opt, key_opt);
-        let connector = create_ssl_connector(&tls_cfg)?;
+        let connector = if use_store_identity {
+            None
+        } else {
+            Some(create_ssl_connector(&tls_cfg)?)
+        };
 
         let proxy_host = self.proxy_host.clone();
         let proxy_port = self.proxy_port;
@@ -313,21 +457,43 @@ impl Http2MuxTransport {
                 let local_ip = tcp.local_addr().ok().map(|a| a.ip());
                 let peer_addr = tcp.peer_addr().ok();
 
-                let ssl = connector
-                    .configure()?
-                    .into_ssl(&proxy_host)
-                    .context("Failed to configure SSL for proxy")?;
-
-                let mut tls_stream = tokio_openssl::SslStream::new(ssl, tcp)?;
-                Pin::new(&mut tls_stream)
-                    .connect()
-                    .await
-                    .context("mTLS handshake failed with Cisco proxy")?;
+                // Type-erase the TLS stream so both backends unify for h2.
+                let io: Pin<Box<dyn AsyncIo>> =
+                    if let Some(connector) = connector {
+                        let ssl = connector
+                            .configure()?
+                            .into_ssl(&proxy_host)
+                            .context("Failed to configure SSL for proxy")?;
+                        let mut tls_stream = tokio_openssl::SslStream::new(ssl, tcp)?;
+                        Pin::new(&mut tls_stream)
+                            .connect()
+                            .await
+                            .context("mTLS handshake failed with Cisco proxy")?;
+                        Box::pin(tls_stream)
+                    } else {
+                        #[cfg(target_os = "windows")]
+                        {
+                            tracing::info!(
+                                "Using Windows certificate-store (TPM) identity via rustls + CNG signer for mTLS"
+                            );
+                            let tls = crate::crypto::rustls_cng::connect(
+                                &proxy_host,
+                                tcp,
+                                b"h2",
+                            )
+                            .await?;
+                            Box::pin(tls)
+                        }
+                        #[cfg(not(target_os = "windows"))]
+                        {
+                            anyhow::bail!("No TLS backend available");
+                        }
+                    };
 
                 let (client, h2_conn) = h2::client::Builder::new()
                     .initial_window_size(1024 * 1024)
                     .initial_connection_window_size(4 * 1024 * 1024)
-                    .handshake(tls_stream)
+                    .handshake(io)
                     .await
                     .context("HTTP/2 handshake failed with Cisco proxy")?;
 
@@ -445,6 +611,14 @@ impl Http2MuxTransport {
 
         let mut headers = HeaderMap::new();
         self.flow_provider.append_headers(&flow_info, &mut headers);
+        crate::dataplane::proxy_auth::apply(&mut headers);
+        // Echo proxy-issued cookies (e.g. `posture-cookie`) back to the proxy,
+        // mirroring the official client's HttpCookieStore behavior.
+        if let Some(cookie) = crate::dataplane::proxy_cookies::cookie_header(&self.proxy_host) {
+            if let Ok(v) = http::HeaderValue::from_str(&cookie) {
+                headers.insert(http::header::COOKIE, v);
+            }
+        }
         (host_str, port_num, headers)
     }
 
@@ -458,6 +632,9 @@ impl Http2MuxTransport {
         F: Fn() -> Result<Request<()>>,
     {
         for attempt in 0..H2_MAX_CONNECT_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(retry_backoff(attempt - 1)).await;
+            }
             let has_more_attempts = attempt + 1 < H2_MAX_CONNECT_ATTEMPTS;
             let (conn_id, mut ready_client) = self.get_or_create_client().await?;
             let request = build_request()?;
@@ -482,11 +659,8 @@ impl Http2MuxTransport {
                 }
             };
 
-            let attempt_timeout = if has_more_attempts {
-                std::cmp::min(self.connect_timeout, H2_FAST_CONNECT_TIMEOUT)
-            } else {
-                self.connect_timeout
-            };
+            let attempt_timeout =
+                connect_attempt_timeout(attempt, has_more_attempts, self.connect_timeout);
 
             let response = match tokio::time::timeout(attempt_timeout, response_future).await {
                 Ok(Ok(resp)) => resp,
@@ -545,7 +719,14 @@ impl Http2MuxTransport {
             };
 
             let status = response.status();
-            tracing::info!("{} response status for {}: {}", proto_label, authority, status);
+            crate::dataplane::proxy_cookies::capture(&self.proxy_host, response.headers());
+            tracing::info!(
+                "{} response status for {}: {} headers {}",
+                proto_label,
+                authority,
+                status,
+                redacted_headers(response.headers())
+            );
 
             if status == http::StatusCode::OK {
                 let (_, recv_stream) = response.into_parts();
@@ -567,6 +748,7 @@ impl Http2MuxTransport {
                     authority
                 );
             } else if status == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+                crate::dataplane::proxy_auth::handle_challenge(response.headers());
                 bail!(
                     "HTTP/2 {} proxy authentication required (407) for {}",
                     proto_label,
@@ -748,5 +930,35 @@ mod tests {
         assert!(!is_retryable_gateway_status(
             http::StatusCode::PROXY_AUTHENTICATION_REQUIRED
         ));
+    }
+
+    #[test]
+    fn redacted_headers_masks_dpop_and_authorization() {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer eyJabc.def.ghi".parse().unwrap());
+        headers.insert("dpop", "eyJproof.header.signature".parse().unwrap());
+        headers.insert("x-request-id", "abc-123".parse().unwrap());
+
+        let out = redacted_headers(&headers);
+        assert!(out.contains("authorization: <redacted>"), "{out}");
+        assert!(out.contains("dpop: <redacted>"), "{out}");
+        assert!(out.contains("x-request-id: abc-123"), "{out}");
+        assert!(!out.contains("eyJ"), "credential leaked: {out}");
+    }
+
+    #[test]
+    fn redact_secrets_masks_jwt_and_bearer_text() {
+        let jwt = ["ey", "J", "abc", ".", "def", ".", "ghi"].concat();
+        let bearer = ["abc", ".", "def", ".", "ghi"].concat();
+        let text = format!(
+            "{{\"access_token\":\"{}\",\"hint\":\"Bearer {}\",\"safe\":\"ok\"}}",
+            jwt, bearer
+        );
+        let out = redact_secrets(&text);
+        assert!(!out.contains(&jwt), "JWT leaked: {out}");
+        assert!(!out.contains(&bearer), "Bearer token leaked: {out}");
+        assert!(out.contains("<redacted-jwt>"), "{out}");
+        assert!(out.contains("Bearer <redacted>"), "{out}");
+        assert!(out.contains("\"safe\":\"ok\""), "{out}");
     }
 }
