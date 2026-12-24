@@ -1,5 +1,5 @@
 use crate::config::{ConfigManager, ZtnaConfig, ZtnaConfigWrapper};
-use crate::crypto::{create_ssl_connector, TlsConfig};
+use crate::crypto::{create_ssl_connector, AsyncIo, TlsConfig};
 use crate::dataplane::mux::configure_proxy_tcp_socket;
 use crate::plugins::{AcidexPayload, OsProfile};
 use anyhow::{bail, Context, Result};
@@ -59,8 +59,32 @@ impl ConfigSync {
         let cert_opt = if cert_path.exists() { Some(cert_path.as_path()) } else { None };
         let key_opt = if key_path.exists() { Some(key_path.as_path()) } else { None };
 
-        let tls_cfg = TlsConfig::for_http1(cert_opt, key_opt);
-        let connector = create_ssl_connector(&tls_cfg)?;
+        let server_policy = match self.config_mgr.load_ztna_config() {
+            Ok(cfg) => crate::crypto::server_policy::ServerCertPolicy::from_ztna_config(&cfg),
+            Err(_) => crate::crypto::server_policy::ServerCertPolicy::none(),
+        };
+        if !server_policy.is_empty() {
+            tracing::info!(
+                "ConfigSync server certificate policy: {} DN rule(s), {} pin(s)",
+                server_policy.dn_rules.len(),
+                server_policy.spki_pins.len()
+            );
+        }
+        // When no PEM private key is present, the Windows certificate-store
+        // (TPM/CNG) identity drives TLS through rustls + NCryptSignHash.
+        #[cfg(target_os = "windows")]
+        let use_store_identity =
+            key_opt.is_none() && crate::crypto::schannel_identity::identity_available();
+        #[cfg(not(target_os = "windows"))]
+        let use_store_identity = false;
+
+        let tls_cfg =
+            TlsConfig::for_http1(cert_opt, key_opt).with_server_policy(server_policy.clone());
+        let connector = if use_store_identity {
+            None
+        } else {
+            Some(create_ssl_connector(&tls_cfg)?)
+        };
 
         tracing::info!("Connecting to ConfigSync server {}:{} (mTLS)", host, port);
         let os_profile = self.os_profile_override.unwrap_or_else(|| {
@@ -108,16 +132,38 @@ impl ConfigSync {
             let _ = tcp.set_nodelay(true);
             configure_proxy_tcp_socket(&tcp);
 
-            let ssl = connector
-                .configure()?
-                .into_ssl(host)
-                .context("Failed to configure SSL for host")?;
-
-            let mut tls_stream = tokio_openssl::SslStream::new(ssl, tcp)?;
-            Pin::new(&mut tls_stream)
-                .connect()
-                .await
-                .context("TLS handshake failed during ConfigSync")?;
+            let mut tls_stream: Pin<Box<dyn AsyncIo>> = if let Some(connector) = connector {
+                let ssl = connector
+                    .configure()?
+                    .into_ssl(host)
+                    .context("Failed to configure SSL for host")?;
+                let s = tokio_openssl::SslStream::new(ssl, tcp)?;
+                let mut s = s;
+                Pin::new(&mut s)
+                    .connect()
+                    .await
+                    .context("TLS handshake failed during ConfigSync")?;
+                Box::pin(s)
+            } else {
+                #[cfg(target_os = "windows")]
+                {
+                    tracing::info!(
+                        "Using Windows certificate-store (TPM) identity via rustls + CNG signer for ConfigSync mTLS"
+                    );
+                    let s = crate::crypto::rustls_cng::connect_with_policy(
+                        host,
+                        tcp,
+                        b"http/1.1",
+                        &server_policy,
+                    )
+                    .await?;
+                    Box::pin(s)
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    anyhow::bail!("No TLS backend available for ConfigSync");
+                }
+            };
 
             tls_stream.write_all(req.as_bytes()).await?;
             tls_stream.write_all(&body_bytes).await?;

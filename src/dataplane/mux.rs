@@ -1,4 +1,5 @@
-use crate::crypto::{create_ssl_connector, TlsConfig};
+use crate::crypto::server_policy::ServerCertPolicy;
+use crate::crypto::{create_ssl_connector, AsyncIo, TlsConfig};
 use crate::plugins::{DefaultAcidexProvider, FlowInfo, FlowMetadataProvider};
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
@@ -298,6 +299,7 @@ pub struct Http2MuxTransport {
     connecting_lock: Arc<Mutex<()>>,
     next_conn_id: AtomicU64,
     connect_timeout: Duration,
+    server_policy: ServerCertPolicy,
 }
 
 impl Http2MuxTransport {
@@ -319,7 +321,23 @@ impl Http2MuxTransport {
             connecting_lock: Arc::new(Mutex::new(())),
             next_conn_id: AtomicU64::new(1),
             connect_timeout: H2_CONNECT_TIMEOUT,
+            server_policy: ServerCertPolicy::none(),
         }
+    }
+
+    /// Enforce `certMatchPolicy` / pinning on the proxy certificate.
+    pub fn with_server_policy(mut self, policy: ServerCertPolicy) -> Self {
+        if !policy.is_empty() {
+            tracing::info!(
+                "Server certificate policy for {}:{}: {} DN rule(s), {} pin(s)",
+                self.proxy_host,
+                self.proxy_port,
+                policy.dn_rules.len(),
+                policy.spki_pins.len()
+            );
+        }
+        self.server_policy = policy;
+        self
     }
 
     async fn try_get_viable_client(&self) -> Option<(u64, h2::client::SendRequest<Bytes>)> {
@@ -386,8 +404,20 @@ impl Http2MuxTransport {
 
         let cert_opt = self.cert_path.as_deref().filter(|p| p.exists());
         let key_opt = self.key_path.as_deref().filter(|p| p.exists());
-        let tls_cfg = TlsConfig::for_h2(cert_opt, key_opt);
-        let connector = create_ssl_connector(&tls_cfg)?;
+        #[cfg(target_os = "windows")]
+        let use_store_identity =
+            key_opt.is_none() && crate::crypto::schannel_identity::identity_available();
+        #[cfg(not(target_os = "windows"))]
+        let use_store_identity = false;
+
+        let server_policy = self.server_policy.clone();
+        let tls_cfg = TlsConfig::for_h2(cert_opt, key_opt)
+            .with_server_policy(self.server_policy.clone());
+        let connector = if use_store_identity {
+            None
+        } else {
+            Some(create_ssl_connector(&tls_cfg)?)
+        };
 
         let proxy_host = self.proxy_host.clone();
         let proxy_port = self.proxy_port;
@@ -407,21 +437,43 @@ impl Http2MuxTransport {
                 let local_ip = tcp.local_addr().ok().map(|a| a.ip());
                 let peer_addr = tcp.peer_addr().ok();
 
-                let ssl = connector
-                    .configure()?
-                    .into_ssl(&proxy_host)
-                    .context("Failed to configure SSL for proxy")?;
-
-                let mut tls_stream = tokio_openssl::SslStream::new(ssl, tcp)?;
-                Pin::new(&mut tls_stream)
-                    .connect()
-                    .await
-                    .context("mTLS handshake failed with Cisco proxy")?;
+                // Type-erase the TLS stream so both backends unify for h2.
+                let io: Pin<Box<dyn AsyncIo>> = if let Some(connector) = connector {
+                    let ssl = connector
+                        .configure()?
+                        .into_ssl(&proxy_host)
+                        .context("Failed to configure SSL for proxy")?;
+                    let mut tls_stream = tokio_openssl::SslStream::new(ssl, tcp)?;
+                    Pin::new(&mut tls_stream)
+                        .connect()
+                        .await
+                        .context("mTLS handshake failed with Cisco proxy")?;
+                    Box::pin(tls_stream)
+                } else {
+                    #[cfg(target_os = "windows")]
+                    {
+                        tracing::info!(
+                            "Using Windows certificate-store (TPM) identity via rustls + CNG signer for mTLS"
+                        );
+                        let tls = crate::crypto::rustls_cng::connect_with_policy(
+                            &proxy_host,
+                            tcp,
+                            b"h2",
+                            &server_policy,
+                        )
+                        .await?;
+                        Box::pin(tls)
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        anyhow::bail!("No TLS backend available");
+                    }
+                };
 
                 let (client, h2_conn) = h2::client::Builder::new()
                     .initial_window_size(1024 * 1024)
                     .initial_connection_window_size(4 * 1024 * 1024)
-                    .handshake(tls_stream)
+                    .handshake(io)
                     .await
                     .context("HTTP/2 handshake failed with Cisco proxy")?;
 

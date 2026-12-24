@@ -17,7 +17,7 @@ use anyhow::bail;
 use foreign_types::ForeignType;
 #[cfg(target_os = "linux")]
 use openssl::pkey::{PKey, Private};
-use openssl::ssl::{SslConnector, SslFiletype, SslMethod};
+use openssl::ssl::{SslConnector, SslFiletype, SslMethod, SslVerifyMode};
 #[cfg(target_os = "linux")]
 use openssl::ssl::SslConnectorBuilder;
 #[cfg(target_os = "linux")]
@@ -66,10 +66,21 @@ extern "C" {
 #[cfg(target_os = "linux")]
 const OSSL_STORE_INFO_PKEY: c_int = 4;
 
+/// Type-erased async TLS stream shared by the OpenSSL and rustls-CNG backends.
+///
+/// Both `tokio_openssl::SslStream` and `tokio_rustls::TlsStream` implement
+/// `AsyncRead + AsyncWrite + Send + Unpin`, so the HTTP/2 and HTTP/1.1 callers
+/// can select a backend without duplicating their handshake logic.
+pub trait AsyncIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> AsyncIo for T {}
+
 pub struct TlsConfig {
     pub cert_path: Option<std::path::PathBuf>,
     pub key_path: Option<std::path::PathBuf>,
     pub alpn_protocols: Vec<u8>,
+    /// Additive server-certificate policy from `ztnaConfig`
+    /// (`certMatchPolicy` + `trusted_cert_pins`). Empty means plain WebPKI.
+    pub server_policy: crate::crypto::server_policy::ServerCertPolicy,
 }
 
 impl TlsConfig {
@@ -78,6 +89,7 @@ impl TlsConfig {
             cert_path: cert_path.map(|p| p.to_path_buf()),
             key_path: key_path.map(|p| p.to_path_buf()),
             alpn_protocols: b"\x02h2".to_vec(),
+            server_policy: crate::crypto::server_policy::ServerCertPolicy::none(),
         }
     }
 
@@ -86,7 +98,18 @@ impl TlsConfig {
             cert_path: cert_path.map(|p| p.to_path_buf()),
             key_path: key_path.map(|p| p.to_path_buf()),
             alpn_protocols: b"\x08http/1.1".to_vec(),
+            server_policy: crate::crypto::server_policy::ServerCertPolicy::none(),
         }
+    }
+
+    /// Attach the proxy's additive server-certificate policy. Used by every
+    /// caller that terminates TLS through the OpenSSL backend.
+    pub fn with_server_policy(
+        mut self,
+        policy: crate::crypto::server_policy::ServerCertPolicy,
+    ) -> Self {
+        self.server_policy = policy;
+        self
     }
 }
 
@@ -445,6 +468,10 @@ pub fn create_ssl_connector(config: &TlsConfig) -> Result<SslConnector> {
     let mut builder = SslConnector::builder(SslMethod::tls_client())
         .context("Failed to create OpenSSL SslConnector builder")?;
 
+    if !config.server_policy.is_empty() {
+        install_server_cert_policy(&mut builder, &config.server_policy);
+    }
+
     // Enable TLS 1.2 and TLS 1.3
     builder.set_min_proto_version(Some(openssl::ssl::SslVersion::TLS1_2))?;
     builder.set_max_proto_version(Some(openssl::ssl::SslVersion::TLS1_3))?;
@@ -570,6 +597,59 @@ pub fn create_ssl_connector(config: &TlsConfig) -> Result<SslConnector> {
     }
 
     Ok(builder.build())
+}
+
+/// Apply the `ztnaConfig` server-certificate policy on top of WebPKI.
+///
+/// This is the OpenSSL twin of `server_policy::PolicyVerifier` on rustls.
+///
+/// Kept as a free function so the handshake tests can add their own test root
+/// to the builder and exercise the exact callback `create_ssl_connector` uses.
+fn install_server_cert_policy(
+    builder: &mut openssl::ssl::SslConnectorBuilder,
+    policy: &crate::crypto::server_policy::ServerCertPolicy,
+) {
+    let policy = policy.clone();
+    tracing::info!(
+        "Server certificate policy active on OpenSSL backend: {} DN rule(s), {} pin(s)",
+        policy.dn_rules.len(),
+        policy.spki_pins.len()
+    );
+    builder.set_verify_callback(
+        SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT,
+        move |preverify_ok, ctx| {
+            if !preverify_ok {
+                return false;
+            }
+            // The callback runs once per chain element; the policy applies to
+            // the end-entity certificate (depth 0) only.
+            if ctx.error_depth() != 0 {
+                return true;
+            }
+            let Some(leaf) = ctx.current_cert() else {
+                tracing::warn!(
+                    "OpenSSL server-certificate policy: no leaf certificate to inspect"
+                );
+                return false;
+            };
+            let der = match leaf.to_der() {
+                Ok(der) => der,
+                Err(e) => {
+                    tracing::warn!(
+                        "OpenSSL server-certificate policy: cannot encode leaf certificate: {e}"
+                    );
+                    return false;
+                }
+            };
+            match policy.check_leaf(&der) {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!("Rejecting TLS server certificate: {e:#}");
+                    false
+                }
+            }
+        },
+    );
 }
 
 pub fn inspect_certificate(cert_path: &Path) -> Result<CertInfo> {
