@@ -1,5 +1,14 @@
 pub mod acme;
 pub mod dpop;
+pub mod server_policy;
+#[cfg(target_os = "windows")]
+pub mod cng_sign;
+#[cfg(target_os = "windows")]
+pub mod rustls_cng;
+#[cfg(target_os = "windows")]
+pub mod schannel_identity;
+#[cfg(target_os = "windows")]
+pub mod tpm_sign;
 
 use anyhow::{Context, Result};
 #[cfg(target_os = "linux")]

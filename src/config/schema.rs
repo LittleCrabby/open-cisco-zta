@@ -42,6 +42,21 @@ pub struct EnrollmentState {
     pub client_cert_alias: Option<String>,
     #[serde(default)]
     pub os_profile: Option<String>,
+    /// Origin of the client mTLS identity. `None` (or `"pem"`) means the
+    /// locally enrolled PEM files; `"windows-store"` means the certificate is
+    /// read from the Windows certificate store (TPM-backed, non-exportable),
+    /// imported from an official Cisco Secure Client enrollment.
+    #[serde(default)]
+    pub cert_source: Option<String>,
+    /// SHA-1 thumbprint of the identity the data plane is using.
+    #[serde(default)]
+    pub cert_thumbprint: Option<String>,
+    #[serde(default)]
+    pub remote_signer: Option<String>,
+    #[serde(default)]
+    pub remote_signer_script: Option<String>,
+    #[serde(default)]
+    pub remote_signer_thumbprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +83,25 @@ pub struct ZtnaConfig {
     pub update_enrollment: Option<UpdateEnrollment>,
     #[serde(default)]
     pub version: Option<u32>,
+    /// Optional server-supplied client-certificate selection policy. When set,
+    /// only certificates whose subject DN matches every rule are eligible.
+    #[serde(default)]
+    pub cert_match_policy: Option<CertMatchPolicy>,
+    /// SHA-256 SPKI pins (base64) for the ZTNA proxy server certificate chain.
+    #[serde(default)]
+    pub trusted_cert_pins: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CertMatchPolicy {
+    #[serde(default)]
+    pub rules: Vec<CertMatchRule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CertMatchRule {
+    pub attribute: String,
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

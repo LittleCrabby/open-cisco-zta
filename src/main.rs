@@ -33,6 +33,33 @@ enum Commands {
     #[command(about = "Trigger a ConfigSync request to Cisco ZTNA proxy")]
     Sync,
 
+    #[command(about = "Store a proxy SSO cookie or session token after a 407")]
+    Auth {
+        #[arg(long, help = "Read the cookie or token from a file instead of stdin")]
+        token_file: Option<PathBuf>,
+    },
+
+    #[command(about = "Re-authenticate the proxy SSO session via a dedicated browser")]
+    Reauth {
+        #[arg(long, default_value_t = 900, help = "Seconds to wait for the browser login")]
+        timeout: u64,
+
+        #[arg(long, help = "Skip the browser and paste the cookie interactively")]
+        no_browser: bool,
+
+        #[arg(long, help = "Read the cookie or token from a file instead of the browser")]
+        token_file: Option<PathBuf>,
+    },
+
+    #[command(about = "Import official Cisco Secure Client enrollment and reuse its Windows cert-store identity")]
+    ImportOfficial {
+        #[arg(long, help = "Path to the official enrollment.json")]
+        enrollment: Option<PathBuf>,
+
+        #[arg(long, help = "Path to the official ztna_config.json")]
+        config: Option<PathBuf>,
+    },
+
     #[command(about = "Run the ZTNA daemon (TUN interface and/or local SOCKS5h proxy)")]
     Run {
         #[arg(
@@ -135,9 +162,32 @@ async fn main() -> Result<()> {
     // 2. If cache is stale (>24h), spawn a background check task.
     let update_task = open_cisco_zta::control::spawn_background_check(config_mgr.base_dir().to_path_buf());
 
+    open_cisco_zta::dataplane::proxy_auth::init(config_mgr.base_dir());
     let res = match cli.command {
         Commands::Status => cmd_status(&config_mgr).await,
         Commands::Sync => cmd_sync(&config_mgr).await,
+        Commands::ImportOfficial { enrollment, config } => {
+            let out = open_cisco_zta::control::import_official::import(
+                &config_mgr,
+                enrollment,
+                config,
+            )?;
+            println!("Imported official enrollment for {} ({})", out.user_id, out.ztna_device_id);
+            println!("  cert fingerprint: {:?}", out.cert_fingerprint);
+            println!("  resources: {}", out.resource_count);
+            Ok(())
+        }
+        Commands::Auth { token_file } => {
+            open_cisco_zta::control::auth::cmd_auth(&config_mgr, token_file).await
+        }
+        Commands::Reauth {
+            timeout,
+            no_browser,
+            token_file,
+        } => {
+            open_cisco_zta::control::auth::cmd_reauth(&config_mgr, timeout, no_browser, token_file)
+                .await
+        }
         Commands::Run {
             proxy_only,
             socks_addr,
@@ -364,6 +414,7 @@ async fn cmd_run(
 ) -> Result<()> {
     open_cisco_zta::control::check_run_privileges(proxy_only)?;
     open_cisco_zta::control::check_conflicting_cisco_agents(force)?;
+    open_cisco_zta::dataplane::proxy_cookies::init(mgr.base_dir());
 
     let enrollment = mgr.load_enrollment()
         .context("Could not load enrollment. Please check ~/.config/open-cisco-zta/enrollment.json")?;
@@ -843,6 +894,11 @@ async fn cmd_enroll(
         acme_dir_url: Some(acme_dir_url.to_string()),
         client_cert_alias: None,
         os_profile: Some(os_profile.to_string()),
+        cert_source: None,
+        cert_thumbprint: None,
+        remote_signer: None,
+        remote_signer_script: None,
+        remote_signer_thumbprint: None,
     };
     mgr.save_enrollment(&enrollment)?;
     println!("  Saved enrollment info to {:?}", mgr.enrollment_path());

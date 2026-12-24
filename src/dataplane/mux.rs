@@ -22,6 +22,100 @@ pub use crate::dataplane::stream::*;
 /// Maximum time to establish a new TCP + mTLS + HTTP/2 connection to the Cisco ZPC proxy.
 const H2_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Headers whose values must never reach a log or debug dump.
+const SENSITIVE_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "proxy-authenticate",
+    "www-authenticate",
+    "dpop",
+];
+
+/// Returns true for credential-bearing headers. Shared by the HTTP/2 proxy
+/// logging path and the enrollment debug dumps so the two cannot drift apart.
+pub(crate) fn is_sensitive_header(name: &str) -> bool {
+    SENSITIVE_HEADERS
+        .iter()
+        .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
+}
+
+/// Mask JWT and Bearer values inside arbitrary text (response bodies, header
+/// values that are not on the sensitive list, debug payloads).
+pub(crate) fn redact_secrets(input: &str) -> String {
+    fn find_ci(haystack: &str, needle: &str) -> Option<usize> {
+        haystack
+            .as_bytes()
+            .windows(needle.len())
+            .position(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    loop {
+        let bearer = find_ci(rest, "bearer ");
+        let jwt = rest.find("eyJ");
+        let next = match (bearer, jwt) {
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+            (Some(b), None) => (b, true),
+            (None, Some(j)) => (j, false),
+            (Some(b), Some(j)) => {
+                if b <= j {
+                    (b, true)
+                } else {
+                    (j, false)
+                }
+            }
+        };
+
+        let (pos, is_bearer) = next;
+        out.push_str(&rest[..pos]);
+        if is_bearer {
+            out.push_str("Bearer <redacted>");
+            let after = &rest[pos + "bearer ".len()..];
+            let end = after
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '}' | ']')
+                })
+                .unwrap_or(after.len());
+            rest = &after[end..];
+        } else {
+            out.push_str("<redacted-jwt>");
+            let after = &rest[pos..];
+            let end = after
+                .find(|c: char| {
+                    !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                })
+                .unwrap_or(after.len());
+            rest = &after[end..];
+        }
+    }
+    out
+}
+
+/// Format headers for logs without leaking credentials or session cookies.
+fn redacted_headers(headers: &HeaderMap) -> String {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            if is_sensitive_header(name.as_str()) {
+                format!("{}: <redacted>", name)
+            } else {
+                format!(
+                    "{}: {}",
+                    name,
+                    redact_secrets(value.to_str().unwrap_or("<binary>"))
+                )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Maximum time to wait for `h2::client::SendRequest::ready()` on a cached connection.
 const H2_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -445,6 +539,7 @@ impl Http2MuxTransport {
 
         let mut headers = HeaderMap::new();
         self.flow_provider.append_headers(&flow_info, &mut headers);
+        crate::dataplane::proxy_auth::apply(&mut headers);
         (host_str, port_num, headers)
     }
 
@@ -545,7 +640,14 @@ impl Http2MuxTransport {
             };
 
             let status = response.status();
-            tracing::info!("{} response status for {}: {}", proto_label, authority, status);
+            crate::dataplane::proxy_cookies::capture(&self.proxy_host, response.headers());
+            tracing::info!(
+                "{} response status for {}: {} headers {}",
+                proto_label,
+                authority,
+                status,
+                redacted_headers(response.headers())
+            );
 
             if status == http::StatusCode::OK {
                 let (_, recv_stream) = response.into_parts();
@@ -567,6 +669,7 @@ impl Http2MuxTransport {
                     authority
                 );
             } else if status == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+                crate::dataplane::proxy_auth::handle_challenge(response.headers());
                 bail!(
                     "HTTP/2 {} proxy authentication required (407) for {}",
                     proto_label,
@@ -748,5 +851,35 @@ mod tests {
         assert!(!is_retryable_gateway_status(
             http::StatusCode::PROXY_AUTHENTICATION_REQUIRED
         ));
+    }
+
+    #[test]
+    fn redacted_headers_masks_dpop_and_authorization() {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer eyJabc.def.ghi".parse().unwrap());
+        headers.insert("dpop", "eyJproof.header.signature".parse().unwrap());
+        headers.insert("x-request-id", "abc-123".parse().unwrap());
+
+        let out = redacted_headers(&headers);
+        assert!(out.contains("authorization: <redacted>"), "{out}");
+        assert!(out.contains("dpop: <redacted>"), "{out}");
+        assert!(out.contains("x-request-id: abc-123"), "{out}");
+        assert!(!out.contains("eyJ"), "credential leaked: {out}");
+    }
+
+    #[test]
+    fn redact_secrets_masks_jwt_and_bearer_text() {
+        let jwt = ["ey", "J", "abc", ".", "def", ".", "ghi"].concat();
+        let bearer = ["abc", ".", "def", ".", "ghi"].concat();
+        let text = format!(
+            "{{\"access_token\":\"{}\",\"hint\":\"Bearer {}\",\"safe\":\"ok\"}}",
+            jwt, bearer
+        );
+        let out = redact_secrets(&text);
+        assert!(!out.contains(&jwt), "JWT leaked: {out}");
+        assert!(!out.contains(&bearer), "Bearer token leaked: {out}");
+        assert!(out.contains("<redacted-jwt>"), "{out}");
+        assert!(out.contains("Bearer <redacted>"), "{out}");
+        assert!(out.contains("\"safe\":\"ok\""), "{out}");
     }
 }
