@@ -598,7 +598,14 @@ impl TunDevice {
                     else {
                         continue;
                     };
-                    if remote.port() == 53 {
+                    // Intercept DNS queries, EXCEPT those addressed to our own
+                    // upstream resolver. When the steering config routes the
+                    // upstream DNS IP into this TUN (e.g. public resolvers in
+                    // the TIA CIDR include list), handling it here would loop
+                    // forever: handle_query relays it back into the TUN.
+                    // Instead let the CONNECT-UDP flow carry it through the
+                    // ZTNA proxy, which resolves it on our behalf.
+                    if remote.port() == 53 && remote.ip() != upstream.ip() {
                         let router = Arc::clone(&router);
                         let fake_pool = fake_pool.clone();
                         let tx = tx.clone();
