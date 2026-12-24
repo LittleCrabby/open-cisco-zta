@@ -1,4 +1,6 @@
+pub mod auth;
 pub mod browser;
+pub mod cdp;
 pub mod enroll;
 pub mod sync;
 pub mod system_check;
