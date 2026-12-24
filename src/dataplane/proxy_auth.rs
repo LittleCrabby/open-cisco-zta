@@ -32,6 +32,37 @@ pub fn init(base_dir: &Path) {
 /// POST `path` to `host:443` over mTLS using the configured PEM identity.
 /// Shared by the authorization-code exchange and the diagnostic probe so both
 /// use the same TLS configuration as the data plane.
+async fn write_http1<S>(
+    mut tls: S,
+    host: &str,
+    path: &str,
+    content_type: &str,
+    body: &str,
+    request_id: &str,
+    enrollment_id: &str,
+) -> Result<Vec<u8>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let header_block = format!(
+        "POST {} HTTP/1.1\r\n\
+         Host: {}\r\n\
+         Content-Type: {}\r\n\
+         Content-Length: {}\r\n\
+         Accept: application/json\r\n\
+         x-request-id: {}\r\n\
+         x-zta-enrollment-id: {}\r\n\
+         Connection: close\r\n\r\n",
+        path, host, content_type, body.len(), request_id, enrollment_id
+    );
+    tls.write_all(header_block.as_bytes()).await?;
+    tls.write_all(body.as_bytes()).await?;
+    tls.flush().await?;
+    let mut buf = Vec::new();
+    tls.read_to_end(&mut buf).await?;
+    Ok(buf)
+}
+
 async fn mtls_post(
     host: &str,
     path: &str,
@@ -42,6 +73,32 @@ async fn mtls_post(
 ) -> Result<Vec<u8>> {
     let dir = BASE_DIR.get().context("proxy_auth::init was not called")?;
     let mgr = crate::config::ConfigManager::with_dir(dir);
+
+    #[cfg(target_os = "windows")]
+    if mgr
+        .load_enrollment()
+        .ok()
+        .and_then(|e| e.cert_source)
+        .as_deref()
+        == Some("windows-store")
+    {
+        let tcp = tokio::net::TcpStream::connect((host, 443))
+            .await
+            .with_context(|| format!("Failed to connect to {host}:443"))?;
+        let _ = tcp.set_nodelay(true);
+        let tls = crate::crypto::rustls_cng::connect(host, tcp, b"http/1.1").await?;
+        return write_http1(
+            tls,
+            host,
+            path,
+            content_type,
+            body,
+            request_id,
+            enrollment_id,
+        )
+        .await;
+    }
+
     let cert = mgr.cert_path();
     let key = mgr.key_path();
     let cert_opt = cert.exists().then_some(cert.as_path());
@@ -63,23 +120,16 @@ async fn mtls_post(
         .await
         .context("mTLS handshake failed for token exchange")?;
 
-    let header_block = format!(
-        "POST {} HTTP/1.1\r\n\
-         Host: {}\r\n\
-         Content-Type: {}\r\n\
-         Content-Length: {}\r\n\
-         Accept: application/json\r\n\
-         x-request-id: {}\r\n\
-         x-zta-enrollment-id: {}\r\n\
-         Connection: close\r\n\r\n",
-        path, host, content_type, body.len(), request_id, enrollment_id
-    );
-    tls.write_all(header_block.as_bytes()).await?;
-    tls.write_all(body.as_bytes()).await?;
-    tls.flush().await?;
-    let mut buf = Vec::new();
-    tls.read_to_end(&mut buf).await?;
-    Ok(buf)
+    write_http1(
+        tls,
+        host,
+        path,
+        content_type,
+        body,
+        request_id,
+        enrollment_id,
+    )
+    .await
 }
 
 pub fn current() -> Option<String> {

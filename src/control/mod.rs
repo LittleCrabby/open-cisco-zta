@@ -2,6 +2,7 @@ pub mod auth;
 pub mod browser;
 pub mod cdp;
 pub mod enroll;
+pub mod import_official;
 pub mod sync;
 pub mod system_check;
 pub mod update_check;

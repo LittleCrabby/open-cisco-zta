@@ -58,6 +58,13 @@ sha2 = "0.10"
 base64 = "0.22"
 ring = "0.17"
 
+# rustls is the TLS stack for identity backends that cannot produce a PEM key
+# (Windows CNG / TPM cert-store identity).
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+rustls-pki-types = "1"
+webpki-roots = "1"
+
 h2 = "0.4"
 http = "1.1"
 http-body-util = "0.1"
@@ -77,6 +84,11 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 
 [target.'cfg(target_os = "windows")'.dependencies]
 schannel = "0.1"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+] }
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 tun = { version = "0.6", features = ["async"] }

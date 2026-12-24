@@ -51,6 +51,15 @@ enum Commands {
         token_file: Option<PathBuf>,
     },
 
+    #[command(about = "Import official Cisco Secure Client enrollment and reuse its Windows cert-store identity")]
+    ImportOfficial {
+        #[arg(long, help = "Path to the official enrollment.json")]
+        enrollment: Option<PathBuf>,
+
+        #[arg(long, help = "Path to the official ztna_config.json")]
+        config: Option<PathBuf>,
+    },
+
     #[command(about = "Run the ZTNA daemon (TUN interface and/or local SOCKS5h proxy)")]
     Run {
         #[arg(
@@ -157,6 +166,17 @@ async fn main() -> Result<()> {
     let res = match cli.command {
         Commands::Status => cmd_status(&config_mgr).await,
         Commands::Sync => cmd_sync(&config_mgr).await,
+        Commands::ImportOfficial { enrollment, config } => {
+            let out = open_cisco_zta::control::import_official::import(
+                &config_mgr,
+                enrollment,
+                config,
+            )?;
+            println!("Imported official enrollment for {} ({})", out.user_id, out.ztna_device_id);
+            println!("  cert fingerprint: {:?}", out.cert_fingerprint);
+            println!("  resources: {}", out.resource_count);
+            Ok(())
+        }
         Commands::Auth { token_file } => {
             open_cisco_zta::control::auth::cmd_auth(&config_mgr, token_file).await
         }
@@ -874,6 +894,11 @@ async fn cmd_enroll(
         acme_dir_url: Some(acme_dir_url.to_string()),
         client_cert_alias: None,
         os_profile: Some(os_profile.to_string()),
+        cert_source: None,
+        cert_thumbprint: None,
+        remote_signer: None,
+        remote_signer_script: None,
+        remote_signer_thumbprint: None,
     };
     mgr.save_enrollment(&enrollment)?;
     println!("  Saved enrollment info to {:?}", mgr.enrollment_path());
